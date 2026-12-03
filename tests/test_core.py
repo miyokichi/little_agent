@@ -73,10 +73,13 @@ class SkillAndToolTests(unittest.TestCase):
             own.mkdir(parents=True)
             (own / "SKILL.md").write_text("# datetime\n\n## Description\nlocal override\n", encoding="utf-8")
 
-            skills = SkillLoader([own.parent, LIBRARY], names={"datetime"}).load_all()
+            loader = SkillLoader([own.parent, LIBRARY], names={"datetime"})
+            skills = loader.load_all()
+            tools = loader.load_tools()
 
         self.assertEqual([skill.name for skill in skills], ["datetime"])
         self.assertIn("local override", skills[0].description)
+        self.assertEqual(tools, [])
 
     def test_skill_loader_reads_script_tools(self) -> None:
         names = {tool.name for tool in SkillLoader(LIBRARY).load_tools()}
@@ -418,6 +421,23 @@ class LLMClientTests(unittest.TestCase):
 
 
 class AgentLoopTests(unittest.TestCase):
+    def test_japanese_requests_send_relevant_skill_instructions_to_the_model(self) -> None:
+        cases = [
+            ("今何時？", "# Skill: datetime", "を呼ぶ。"),
+            ("今日の日付を教えて", "# Skill: datetime", "を呼ぶ。"),
+            ("Excelファイルを読んで", "# Skill: excel_file", "古い `.xls` 形式は非対応。"),
+            ("スクリーンショットを撮って", "# Skill: screen_capture", "pip install mss Pillow"),
+        ]
+        llm = RecordingLLM({"content": "ok"})
+        agent = Agent(_config(), SkillLoader(LIBRARY))
+        agent.llm = llm
+
+        for query, skill, instruction in cases:
+            with self.subTest(query=query):
+                agent.run(query)
+                self.assertIn(skill, llm.calls[-1][0].content)
+                self.assertIn(instruction, llm.calls[-1][0].content)
+
     def test_local_fallback_agent_can_use_datetime(self) -> None:
         agent = Agent(_config((Path.cwd() / ".test-workspace")), SkillLoader(LIBRARY))
 

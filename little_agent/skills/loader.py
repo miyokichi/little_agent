@@ -23,7 +23,7 @@ class SkillLoader:
         self.names = set(names) if names is not None else None
 
     def load_all(self) -> list[Skill]:
-        return [self._load(path) for path in self._skill_files("SKILL.md")]
+        return [self._load(directory / "SKILL.md") for directory in self._skill_dirs()]
 
     def warning(self) -> str | None:
         """Why this loader found nothing, or ``None`` when it found skills."""
@@ -38,25 +38,25 @@ class SkillLoader:
 
     def load_tools(self) -> list[ScriptSkillTool]:
         tools: list[ScriptSkillTool] = []
-        for manifest_path in self._skill_files("tools.json"):
+        for directory in self._skill_dirs():
+            manifest_path = directory / "tools.json"
+            if not manifest_path.is_file():
+                continue
             try:
                 tools.extend(self._load_tools_manifest(manifest_path))
             except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
                 print(f"Warning: skipped invalid skill tool manifest {manifest_path}: {exc}")
         return tools
 
-    def _skill_files(self, filename: str) -> list[Path]:
-        """Matching files across the roots, one per skill folder name."""
+    def _skill_dirs(self) -> list[Path]:
+        """Resolve each skill folder as a unit before reading its files."""
 
         found: dict[str, Path] = {}
         for root in self.roots:
-            if not root.exists():
-                continue
-            for path in sorted(root.glob(f"*/{filename}")):
-                skill_name = path.parent.name
-                if self.names is not None and skill_name not in self.names:
-                    continue
-                found.setdefault(skill_name, path)
+            for path in root.glob("*/SKILL.md"):
+                directory = path.parent
+                if path.is_file() and (self.names is None or directory.name in self.names):
+                    found.setdefault(directory.name, directory)
         return [found[name] for name in sorted(found)]
 
     def _load(self, path: Path) -> Skill:
@@ -77,6 +77,7 @@ class SkillLoader:
             allowed_tools=allowed_tools,
             instructions=instructions,
             path=path,
+            setup=self._section(raw, "Setup"),
         )
 
     def _load_tools_manifest(self, path: Path) -> list[ScriptSkillTool]:
@@ -126,9 +127,13 @@ class SkillLoader:
     @staticmethod
     def _score(skill: Skill, text: str) -> int:
         haystack = f"{skill.name} {skill.description} {skill.when_to_use}".lower()
-        words = {word for word in re.findall(r"[\w一-龯ぁ-んァ-ンー]+", text.lower()) if len(word) >= 2}
+        text = text.lower()
+        words = set(re.findall(r"\w{2,}", text))
+        # Japanese sentences often have no spaces. Match kanji, katakana and
+        # other word runs separately so particles don't bind the whole request.
+        words.update(re.findall(r"[一-龯々]{2,}|[ァ-ヺー]{2,}|[^\Wぁ-ゖ一-龯々ァ-ヺー]{2,}", text))
         score = sum(1 for word in words if word in haystack)
-        if skill.name.lower() in text.lower():
+        if skill.name.lower() in text:
             score += 3
         return score
 
