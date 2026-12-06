@@ -682,6 +682,8 @@ class TaskIsolationTests(unittest.TestCase):
         class Recorder:
             def complete(self, model, messages, tools):
                 seen.append([message.role for message in messages])
+                if not tools.names():
+                    return {"content": '{"skills": []}'}
                 return {"content": "done", "tool_calls": []}
 
         with TemporaryDirectory() as tmp:
@@ -708,7 +710,7 @@ class TaskIsolationTests(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
-        self.assertEqual(seen, [["system", "user"], ["system", "user"]])
+        self.assertEqual(seen, [["system", "user"]] * 4)
 
     def test_a_served_agent_persists_no_memory(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -853,6 +855,8 @@ class WorkGrantOverA2ATests(unittest.TestCase):
                     self.step = 0
 
                 def complete(self, model, messages, tools):
+                    if not tools.names():
+                        return {"content": '{"skills": []}'}
                     for message in messages:
                         if message.role == "tool":
                             outcomes.append(str(message.content))
@@ -945,6 +949,8 @@ class WorkGrantOverA2ATests(unittest.TestCase):
                     self.done = False
 
                 def complete(self, model, messages, tools):
+                    if not tools.names():
+                        return {"content": '{"skills": []}'}
                     if self.done:
                         return {"content": "written", "tool_calls": []}
                     self.done = True

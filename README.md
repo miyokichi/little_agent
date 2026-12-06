@@ -329,7 +329,9 @@ Skillの説明。
 Agentが従う手順や注意点。
 ```
 
-Skill選択は軽量なキーワードスコアリングで、実行ごとに instruction + context に対して行われます。
+Skill が利用できる場合、実行前に設定済みの LLM を1回呼び出します。現在の依頼と context、会話履歴のテキスト、Agent Profile で利用できる Skill の名前・説明・`When to use` を渡して、必要な Skill を最大3件選びます。選ばれた Skill の本文は実行時のシステムプロンプトに入ります。
+
+API キーが未設定の場合や選択の呼び出し・応答検証に失敗した場合は、依頼と context のキーワード照合で選びます。ログが有効な場合は、選択時のトークンも usage に記録されます。
 
 ### Skill Script Tool仕様
 
@@ -839,7 +841,6 @@ python -m pytest -q
 - A2Aはブロッキング＋ポーリングのみ（`message/stream` のSSEとpush通知は意図的に未対応）
 - タスクストアはインメモリ（プロセス再起動で消えます）
 - PowerShell安全ガードは簡易的です
-- Skill選択はキーワードスコアリング（embedding検索やLLM routingは未実装）
 - Web検索Toolはありません（`fetch_url` によるURL取得のみ）
 - Structured Output に失敗したときの自動リトライは行いません（そのまま失敗として返します）
 

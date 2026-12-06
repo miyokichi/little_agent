@@ -11,6 +11,7 @@ from little_agent.agent import Agent
 from little_agent.config import AgentConfig
 from little_agent.llm import LocalRuleClient, OpenAICompatibleChatClient, OpenAICompatibleResponsesClient
 from little_agent.messages import Message
+from little_agent.skills.loader import SkillLoader
 from little_agent.tools import default_tools
 from little_agent.tools.base import ToolRegistry
 from test_gui import ChatWorker, harness, next_event
@@ -68,6 +69,29 @@ def test_responses_without_tools_or_shared_history(monkeypatch):
     assert "tools" not in requests[0][1]
     assert "first conversation" not in json.dumps(requests[1][1])
     assert "previous_response_id" not in requests[1][1]
+
+
+@pytest.mark.parametrize("api_mode,input_key", [("chat_completions", "messages"), ("responses", "input")])
+def test_skill_selection_requests_no_tools_and_passes_instructions_to_execution(monkeypatch, tmp_path,
+                                                                               api_mode, input_key):
+    def reply(content):
+        if api_mode == "responses":
+            return answer(content)
+        return {"choices": [{"message": {"content": content}}]}
+
+    requests = wire(monkeypatch, reply('{"skills": ["datetime"]}'), reply("done"))
+    config = AgentConfig(model="mock", workspace=tmp_path, require_confirmation=False,
+                         openai_api_key="dummy", openai_base_url="http://localhost/v1",
+                         enable_logging=False, api_mode=api_mode)
+    agent = Agent(config, SkillLoader(config.skill_library_dir, names={"datetime"}))
+
+    assert agent.run("今何時？").text == "done"
+    (_, selection), (_, execution) = requests
+    assert "tools" not in selection
+    assert "tool_choice" not in selection
+    assert json.loads(selection[input_key][1]["content"])["request"] == "今何時？"
+    assert "# Skill: datetime" in execution[input_key][0]["content"]
+    assert execution["tools"]
 
 
 def test_responses_image_input_and_manual_tool_history(monkeypatch):

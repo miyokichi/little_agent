@@ -46,9 +46,11 @@ class OpenAICompatibleChatClient(LLMClient):
         body: dict[str, Any] = {
             "model": model,
             "messages": [self._message_payload(message) for message in messages],
-            "tools": tools.openai_schemas(),
-            "tool_choice": "auto",
         }
+        schemas = tools.openai_schemas()
+        if schemas:
+            body["tools"] = schemas
+            body["tool_choice"] = "auto"
         response = self._post_json("/chat/completions", body)
         choice = response["choices"][0]["message"]
         return {
