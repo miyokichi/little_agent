@@ -51,12 +51,12 @@ class SkillAndToolTests(unittest.TestCase):
         self.assertGreaterEqual(
             {skill.name for skill in skills},
             {
-                "file_manager",
-                "python_coder",
-                "windows_operator",
-                "skill_creator",
-                "excel_file",
-                "ppt_file",
+                "file-manager",
+                "python-coder",
+                "windows-operator",
+                "skill-creator",
+                "excel-file",
+                "ppt-file",
             },
         )
 
@@ -424,13 +424,13 @@ class AgentLoopTests(unittest.TestCase):
     def test_llm_selects_profile_skills_using_current_request_and_conversation(self) -> None:
         llm = Mock()
         llm.complete.side_effect = [
-            {"content": '{"skills": ["excel_file"]}',
+            {"content": '{"skills": ["excel-file"]}',
              "usage": {"prompt_tokens": 15, "completion_tokens": 5}},
             {"content": "done"},
         ]
         with tempfile.TemporaryDirectory() as tmp:
             agent = Agent(_config(Path(tmp), enable_logging=True),
-                          SkillLoader(LIBRARY, names={"datetime", "excel_file"}), llm=llm)
+                          SkillLoader(LIBRARY, names={"datetime", "excel-file"}), llm=llm)
             result = agent.run("では、そちらを確認して", context={"path": "budget.xlsx"},
                                history=[Message("user", "予算表の中身を見たい")])
             self.assertEqual(agent.logger.usage_totals.total_tokens,
@@ -442,13 +442,13 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(model, agent.config.model)
         self.assertEqual(tools.names(), [])
         payload = json.loads(messages[1].content)
-        self.assertEqual({item["id"] for item in payload["catalog"]}, {"datetime", "excel_file"})
+        self.assertEqual({item["id"] for item in payload["catalog"]}, {"datetime", "excel-file"})
         self.assertEqual(payload["conversation"], [{"role": "user", "content": "予算表の中身を見たい"}])
         self.assertIn("では、そちらを確認して", payload["request"])
         self.assertIn("budget.xlsx", payload["request"])
         self.assertNotIn("古い `.xls` 形式は非対応。", messages[1].content)
         system = execution.args[1][0].content
-        self.assertIn("# Skill: excel_file", system)
+        self.assertIn("# Skill: excel-file", system)
         self.assertIn("古い `.xls` 形式は非対応。", system)
         self.assertNotIn("# Skill: datetime", system)
         self.assertIn("get_datetime", execution.args[2].names())
@@ -458,10 +458,10 @@ class AgentLoopTests(unittest.TestCase):
         agent = Agent(_config(), SkillLoader(LIBRARY), llm=llm)
 
         self.assertEqual(agent.run("今日の日付を教えて").text, "done")
-        self.assertIn("(no matching skills)", llm.calls[1][0].content)
+        self.assertNotIn("## Active skills", llm.calls[1][0].content)
 
     def test_skill_selection_falls_back_when_api_fails_or_returns_invalid_selection(self) -> None:
-        for reply in (RuntimeError("offline"), {"content": '{"skills": ["excel_file"]}'},
+        for reply in (RuntimeError("offline"), {"content": '{"skills": ["excel-file"]}'},
                       {"content": "not JSON"}, {"content": ["invalid content"]}):
             with self.subTest(reply=reply):
                 llm = Mock()
@@ -488,8 +488,8 @@ class AgentLoopTests(unittest.TestCase):
         cases = [
             ("今何時？", "# Skill: datetime", "を呼ぶ。"),
             ("今日の日付を教えて", "# Skill: datetime", "を呼ぶ。"),
-            ("Excelファイルを読んで", "# Skill: excel_file", "古い `.xls` 形式は非対応。"),
-            ("スクリーンショットを撮って", "# Skill: screen_capture", "pip install mss Pillow"),
+            ("Excelファイルを読んで", "# Skill: excel-file", "古い `.xls` 形式は非対応。"),
+            ("スクリーンショットを撮って", "# Skill: screen-capture", "pip install mss Pillow"),
         ]
         for query, skill, instruction in cases:
             with self.subTest(query=query):
