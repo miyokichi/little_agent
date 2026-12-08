@@ -108,15 +108,31 @@ little-agent serve-mcp --agent observer             # MCPサーバ（stdio）と
 
 ## Agent execution
 
-`agent.run()` の1回が、独立した1回の実行です。
+チャットの1ターン、A2Aの1タスク、MCP経由で受けた1件の依頼は、共通の `Agent.run()` で処理します。図の青い枠は、フックを登録したときにコールバックが呼ばれる位置です。
 
-```text
-instruction + context + history + Agent Profile(Skills/Tools) + Memory
-        ↓
-     Agent Loop（LLM → tool_calls → Tool実行 → tool result → …）
-        ↓
-      Result
+```mermaid
+flowchart TD
+    entry["Chat（CLI・GUI） / A2A / MCP"] --> start["Agent.run() · 停止状態をリセット"]
+    start --> start_hook["run_start"]
+    start_hook --> prepare["MCPツールの更新確認・Skill選択<br/>依頼、履歴、必要に応じてMemoryからメッセージを組み立てる"]
+    prepare --> step{"次のステップに進める？"}
+    step -->|進める| llm["LLMにメッセージとツール定義を送る"]
+    step -->|停止要求・上限到達| result["RunResultを作成<br/>output_schema指定時はJSONを検証"]
+    llm --> calls{"ツール呼び出しがある？"}
+    llm -->|リクエスト失敗| result
+    calls -->|ない・最終回答| result
+    calls -->|ある| tools["呼び出しごとに before_tool → 結果の確定 → after_tool<br/>ツール結果をメッセージに追加"]
+    tools -->|呼び出しの処理後| step
+    tools -->|処理中に停止| result
+    result -->|JSON検証に失敗| error["StructuredOutputError"]
+    result -->|結果を作成できた| memory["最終回答に到達し、対応するMemoryがあれば実行後処理"]
+    memory --> end_hook["run_end"]
+    end_hook --> done["呼び出し元に結果を返す"]
+    classDef hook fill:#dbeafe,stroke:#2563eb,color:#1e3a8a
+    class start_hook,tools,end_hook hook
 ```
+
+ツール呼び出しを含む応答が返ると、エージェントはその応答に含まれる呼び出しを順番に処理し、結果をまとめて次のLLMリクエストに渡します。ステップ上限はこのループでのLLM呼び出し回数に適用されます。同じ応答に複数のツール呼び出しがあっても1ステップです。ツール単位の処理は [実行フック](#実行フック) を参照してください。
 
 ```python
 from little_agent.agent import Agent
@@ -835,6 +851,53 @@ python -m pytest -q
 **外部のToolをつなぐ**: MCPサーバなら `mcp.json` に書くだけです。coreもSkillも変更不要です。
 
 **Memoryの保存先を変える**: `little_agent/memory/store.py` の `MemoryStore` プロトコル（`sections` / `tools` / `learn` / `describe`）を満たすクラスを作り、`build_agent(..., memory=...)` に渡します。Runtime側の変更は要りません。
+
+### 実行フック
+
+次の図は、エージェントがツール呼び出しを1件処理するときの流れです。フックで拒否した場合や、ユーザーが確認をキャンセルした場合も、結果は `after_tool` に渡ります。
+
+```mermaid
+flowchart TD
+    call["ツール呼び出し1件"] --> before["before_tool"]
+    before --> decision{"フックの戻り値"}
+    decision -->|理由の文字列| blocked["スキップし、拒否理由を結果にする"]
+    decision -->|None| lookup["ツールを検索し、必要ならユーザーに確認"]
+    lookup -->|実行できる| execute["ツールを実行し、成功・エラーの結果を作る"]
+    lookup -->|未登録・確認で拒否| skipped["未登録・キャンセルを結果にする"]
+    blocked --> after["after_tool"]
+    skipped --> after
+    execute --> after
+    after --> append["結果を会話メッセージに追加し、次の呼び出しへ"]
+    classDef hook fill:#dbeafe,stroke:#2563eb,color:#1e3a8a
+    class before,after hook
+```
+
+たとえば、ツールを1件使ってから回答する場合の順序は `run_start → before_tool → after_tool → run_end` です。ツールなしで回答すると `run_start → run_end` になります。
+
+#### 登録例
+
+ファイル削除を実行前に止めるには、次の関数を `my_hooks.py` に保存します。
+
+```python
+def on_event(event, payload):
+    if event == "before_tool" and payload["tool"] == "delete_file":
+        return "このエージェントではファイル削除を許可していません。"
+```
+
+`.env` に `LITTLE_AGENT_HOOK=my_hooks:on_event` を設定し、`my_hooks.py` があるディレクトリで `python -m little_agent chat` を起動します。GUI やサーバーでも、同じ Python 環境からインポートできる関数を指定できます。組み込み利用では `Agent(..., hook=on_event)` または `build_agent(..., hook=on_event)` で直接渡せます。
+
+| イベント | タイミング | payload の内容 |
+| --- | --- | --- |
+| `run_start` | 停止状態のリセット後、MCPの更新確認やプロンプトの組み立て前 | `instruction`（元の依頼文） |
+| `before_tool` | ツールの検索・確認・実行前 | `tool`、`tool_call_id`、`arguments` |
+| `after_tool` | 呼び出しの結果が確定した後、メッセージに追加する前 | 上記の3項目と `output`（モデルに渡す結果テキスト） |
+| `run_end` | 結果の検証と対象のMemoryの実行後処理を経て、`RunResult` を返す直前 | `text`、`completed`（ツール呼び出しのないモデル応答に到達したか） |
+
+フックは同期的に動作し、ツール引数はコピーで渡されます。フックが返した値を使うのは `before_tool` だけです。
+
+- 緊急停止で処理に入る前にスキップされた呼び出しでは、ツール前後のフックもスキップされます。
+- 停止、ステップ上限、LLMリクエストの失敗をテキストの結果として返す場合は、`run_end` に `completed=False` が渡ります。
+- 構造化出力の検証や、`run_end` より前のフックで例外が発生すると、`run_end` に到達する前に実行が中断され、例外が呼び出し元へ伝わります。
 
 ## 現在の制限
 

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -31,6 +32,7 @@ from typing import TYPE_CHECKING, Any
 from little_agent import schema as json_schema
 from little_agent.config import AgentConfig
 from little_agent.control import StopController
+from little_agent.hooks import Hook, load_hook
 from little_agent.llm import (
     LLMClient,
     LocalRuleClient,
@@ -97,8 +99,12 @@ class Agent:
         core_tools: set[str] | None = None,
         memory: MemoryStore | None = None,
         mcp: "McpView | None" = None,
+        hook: Hook | None = None,
     ) -> None:
         self.config = config
+        self.hook = hook
+        if self.hook is None and config.hook:
+            self.hook = load_hook(config.hook)
         self.skills = skills
         # No store means "remember nothing" — never a silent fallback to disk.
         self.memory: MemoryStore = memory or NullMemoryStore()
@@ -145,6 +151,8 @@ class Agent:
         """
 
         self.stop.reset()
+        if self.hook is not None:
+            self.hook("run_start", {"instruction": instruction})
         if self.mcp is not None and self.mcp.refresh():
             self._register_mcp_tools()
         prompt = self._compose_prompt(instruction, context)
@@ -187,6 +195,8 @@ class Agent:
             except Exception as exc:
                 import warnings
                 warnings.warn(f"Memory learning failed: {exc}", RuntimeWarning, stacklevel=2)
+        if self.hook is not None:
+            self.hook("run_end", {"text": result.text, "completed": execution.completed})
         return result
 
     def _loop(self, execution: _Execution) -> str:
@@ -262,7 +272,7 @@ class Agent:
                         stopped = True
                         output, images = self._stop_message(), ()
                     else:
-                        output, images = self._run_tool(execution, call["name"], call.get("arguments", {}))
+                        output, images = self._dispatch_tool(execution, call)
                     messages.append(
                         Message(
                             role="tool",
@@ -449,6 +459,30 @@ class Agent:
             if tool.name not in self.tools.names():
                 self.tools.register(tool)
                 self._mcp_tool_names.append(tool.name)
+
+    def _dispatch_tool(
+        self, execution: _Execution, call: dict[str, Any]
+    ) -> tuple[str, tuple[str, ...]]:
+        name, arguments = call["name"], call["arguments"]
+        if self.hook is None:
+            return self._run_tool(execution, name, arguments)
+
+        def payload() -> dict[str, Any]:
+            return {"tool": name, "tool_call_id": call["id"], "arguments": deepcopy(arguments)}
+
+        reason = self.hook("before_tool", payload())
+        if reason is not None and not isinstance(reason, str):
+            raise TypeError("before_tool must return a reason string or None")
+        if self.stop.triggered:
+            output, images = self._stop_message(), ()
+        elif reason is not None:
+            if self.logger:
+                self.logger.log_tool("tool_blocked", tool=name, arguments=arguments, reason=reason)
+            output, images = f"Blocked by hook: {reason}", ()
+        else:
+            output, images = self._run_tool(execution, name, arguments)
+        self.hook("after_tool", {**payload(), "output": output})
+        return output, images
 
     def _run_tool(
         self, execution: _Execution, name: str, arguments: dict[str, Any]

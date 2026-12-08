@@ -113,6 +113,7 @@ class AgentConfig:
     # Empty means no MCP servers at all.
     mcp_config_paths: tuple[Path, ...] = ()
     api_mode: str = "chat_completions"
+    hook: str | None = None
 
     def __post_init__(self) -> None:
         if self.api_mode not in {"chat_completions", "responses"}:
@@ -192,4 +193,5 @@ class AgentConfig:
                 1, int(os.getenv("LITTLE_AGENT_MAX_PARALLEL_DELEGATIONS", "4"))
             ),
             mcp_config_paths=tuple(dict.fromkeys((global_mcp, project_mcp))),
+            hook=os.getenv("LITTLE_AGENT_HOOK", "").strip() or None,
         )

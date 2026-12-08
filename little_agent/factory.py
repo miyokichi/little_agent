@@ -14,6 +14,7 @@ from little_agent.agent import Agent
 from little_agent.agents import AgentProfile
 from little_agent.config import AgentConfig
 from little_agent.control import StopController
+from little_agent.hooks import Hook
 from little_agent.memory.store import MemoryStore, NullMemoryStore
 from little_agent.skills.loader import SkillLoader
 
@@ -29,6 +30,7 @@ def build_agent(
     depth: int = 0,
     memory: MemoryStore | None = None,
     mcp: "McpView | None" = None,
+    hook: Hook | None = None,
 ) -> Agent:
     """Construct an Agent for a profile (use agents.default_profile for the library).
 
@@ -75,6 +77,7 @@ def build_agent(
         core_tools=profile.core_tools_set(),
         memory=memory or NullMemoryStore(),
         mcp=mcp,
+        hook=hook,
     )
 
     if depth < config.max_delegation_depth:
