@@ -139,7 +139,7 @@ class HindsightMemoryStore(NullMemoryStore):
             return False
         records = []
         for m in messages:
-            if m.role == "system" or m.name == "hindsight_context":
+            if m.role == "system" or m.name in {"hindsight_context", "hook_context"}:
                 continue
             if m.role == "tool" and text_content(m.content).startswith("[hindsight_"):
                 continue
@@ -152,7 +152,7 @@ class HindsightMemoryStore(NullMemoryStore):
         # even though the automatic reflection also had tool evidence available.
         dialogue = [(m.role, text_content(m.content)) for m in messages
                     if m.role in ("user", "assistant") and not m.tool_calls
-                    and m.name != "hindsight_context"]
+                    and m.name not in {"hindsight_context", "hook_context", "hook_interim"}]
         key = hashlib.sha256(json.dumps(dialogue, ensure_ascii=False).encode()).hexdigest()
         if key in self._reflected:
             return False

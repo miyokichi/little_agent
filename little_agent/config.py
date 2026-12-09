@@ -117,15 +117,23 @@ class AgentConfig:
     mcp_config_paths: tuple[Path, ...] = ()
     api_mode: str = "chat_completions"
     hook: str | None = None
+    hook_settings: Path | None = None
+    hook_project_dir: Path | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.api_mode not in {"chat_completions", "responses"}:
             raise ValueError("LITTLE_AGENT_API_MODE must be chat_completions or responses.")
+        if self.hook_settings is not None:
+            # Keep the operator's project root when a served task changes cwd.
+            project_dir = (self.hook_project_dir or self.workspace).resolve()
+            object.__setattr__(self, "hook_project_dir", project_dir)
+            object.__setattr__(self, "hook_settings", (project_dir / self.hook_settings.expanduser()).absolute())
 
     @classmethod
     def from_env(cls) -> "AgentConfig":
         load_dotenv()
         workspace = Path(os.getenv("LITTLE_AGENT_WORKSPACE", ".")).resolve()
+        hook_settings = os.getenv("LITTLE_AGENT_HOOK_SETTINGS", "").strip()
         configured_log_dir = Path(os.getenv("LITTLE_AGENT_LOG_DIR", "logs"))
         log_dir = configured_log_dir if configured_log_dir.is_absolute() else workspace / configured_log_dir
         log_dir = log_dir.resolve()
@@ -197,4 +205,5 @@ class AgentConfig:
             ),
             mcp_config_paths=tuple(dict.fromkeys((global_mcp, project_mcp))),
             hook=os.getenv("LITTLE_AGENT_HOOK", "").strip() or None,
+            hook_settings=Path(hook_settings) if hook_settings else None,
         )

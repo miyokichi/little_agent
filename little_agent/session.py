@@ -61,8 +61,10 @@ class ChatSession:
         does not cause the earlier turns to be learned twice.
         """
 
+        hook_session_id = self.agent.hook_session_id
         self.agent.directory_adder = None
         self.agent = agent
+        self.agent.hook_session_id = hook_session_id
         self.agent.config = replace(
             agent.config,
             readable_paths=tuple(dict.fromkeys((*agent.config.readable_paths, *self._readable))),
@@ -110,6 +112,8 @@ class ChatSession:
         except StructuredOutputError as exc:
             return f"Structured output error: {exc}"
         answer = result.text
+        if result.prompt_blocked:
+            return answer
         self._active_skills = result.skills
         self.history.append(Message(role="user", content=text))
         self.history.append(Message(role="assistant", content=answer))

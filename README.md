@@ -897,6 +897,54 @@ python -m pytest -q
 
 ### 実行フック
 
+[Claude Codeのフック仕様](https://code.claude.com/docs/en/hooks) に沿ったJSON設定で、同期コマンドフックを登録できます。
+たとえば以下を `.claude/settings.json` に保存し、`.env` の `LITTLE_AGENT_HOOK_SETTINGS=.claude/settings.json` で読み込むファイルを指定します。相対パスの基準は設定済みのworkspaceです。
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "delete_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python",
+            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/check_delete.py"],
+            "timeout": 10,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+たとえば `check_delete.py` で標準入力を `json.load(sys.stdin)` で読み、禁止する場合は理由を標準エラーへ書いて `sys.exit(2)` で終了します。`matcher` にはlittle_agentのTool名を指定します。`*` と空文字は全件、`write_file|delete_file` は完全一致のいずれか、`^mcp__` は正規表現です。
+
+| イベント | 発火条件と主な入力 | 出力の効果 |
+| --- | --- | --- |
+| `UserPromptSubmit` | Skill選択やLLM呼び出しの前。`prompt` | 終了コード `2` または `decision: "block"` で依頼を拒否。終了コード `0` のテキストや `additionalContext` をモデルへ渡せる |
+| `PreToolUse` | Toolの実行前。`tool_name`、`tool_input`、`tool_use_id` | 終了コード `2` または `permissionDecision: "deny"` で拒否。`"ask"` で確認。`updatedInput` で引数を置き換え、Toolのスキーマと通常の権限を適用 |
+| `PostToolUse` | Tool成功後。上記のTool入力と `tool_response`（結果テキスト） | `additionalContext` や `decision: "block"` の理由を結果とともにモデルへ渡す。`updatedToolOutput` はモデルへ返す結果を文字列で置き換える |
+| `PostToolUseFailure` | 実行したToolの失敗後。Tool入力と `error`、`is_interrupt` | 理由や `additionalContext` をモデルへ渡す |
+| `Stop` | モデルが最終回答を返したとき。`last_assistant_message`、`stop_hook_active` | 終了コード `2` または `decision: "block"` と理由で回答を見直す。再実行も通常のステップ上限内で行う |
+
+共通入力は `hook_event_name`、`session_id`、`prompt_id`、`cwd`、`permission_mode`、`transcript_path` です。
+`transcript_path` はlittle_agentの会話ログを指し、ログを無効にしている場合は `null` です。
+JSONで返すときは終了コード `0` を使用し、`permissionDecision`、`updatedInput`、`updatedToolOutput`、`additionalContext` は `hookSpecificOutput` 内に `hookEventName` と一緒に指定します。 `continue: false` と `stopReason` で後続処理を止められます。Toolの前後では、現在のTool結果が確定したあとに停止します。
+
+`permissionDecision: "allow"` を返しても、little_agentの既存のTool確認・アクセス制限が適用されます。
+フック自身はホスト上でコマンドとして実行されるので、信頼できる設定ファイルを指定してください。`args` ありは実行ファイルを直接呼び、なしはシェルで実行します。`CLAUDE_PROJECT_DIR` は設定元のworkspaceを指します。委譲先が別のworkspaceで実行する場合も、フックスクリプトの参照先は切り替わりません。
+複数のフックは設定順に実行し、拒否は許可や確認より優先します。失敗時に拒否したい場合は `onFailure: "block"` を指定します。JSONコマンドフックは `disableAllHooks: true` で無効化できます。
+
+対応範囲は表の5イベントと同期の `command` ハンドラーです。Claude Code独自のセッションイベント、Skill内フック、`if` 権限ルール、非同期、HTTP、LLMハンドラーなどは対象外です。ファイルは起動時に明示指定し、インストール済みClaude Codeの設定を自動探索しません。
+
+#### Pythonコールバック
+
+従来の `LITTLE_AGENT_HOOK=module:function` と `Agent(..., hook=...)` も利用できます。
+
 次の図は、エージェントがツール呼び出しを1件処理するときの流れです。フックで拒否した場合や、ユーザーが確認をキャンセルした場合も、結果は `after_tool` に渡ります。
 
 ```mermaid

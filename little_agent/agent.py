@@ -24,13 +24,16 @@ from __future__ import annotations
 
 import json
 import re
+import warnings
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from little_agent import schema as json_schema
+from little_agent.command_hooks import CommandHooks, HookOutcome
 from little_agent.config import AgentConfig
 from little_agent.control import StopController
 from little_agent.hooks import Hook, load_hook
@@ -74,6 +77,7 @@ class RunResult:
     text: str
     data: Any | None = None
     skills: tuple[str, ...] = ()
+    prompt_blocked: bool = False
 
     def __str__(self) -> str:
         return self.text
@@ -89,6 +93,16 @@ class _Execution:
     on_progress: Callable[[str], None] | None = None
     tools: ToolRegistry | None = None
     active_skills: dict[str, Skill] = field(default_factory=dict)
+    prompt_id: str = field(default_factory=lambda: str(uuid4()))
+    hook_context: list[str] = field(default_factory=list)
+    hook_stop_reason: str | None = None
+
+
+@dataclass(slots=True)
+class _ToolOutcome:
+    output: str
+    images: tuple[str, ...] = ()
+    succeeded: bool | None = None  # None means the tool did not execute.
 
 
 class Agent:
@@ -109,6 +123,11 @@ class Agent:
         self.hook = hook
         if self.hook is None and config.hook:
             self.hook = load_hook(config.hook)
+        self.command_hooks = (
+            CommandHooks(config.hook_settings, project_dir=config.hook_project_dir or config.workspace)
+            if config.hook_settings else None
+        )
+        self.hook_session_id = str(uuid4())
         self.skills = skills
         # No store means "remember nothing" — never a silent fallback to disk.
         self.memory: MemoryStore = memory or NullMemoryStore()
@@ -127,6 +146,7 @@ class Agent:
         self._register_mcp_tools()
         self.llm = llm or self._default_llm(config)
         self.confirm = confirm or (lambda _name, _args: True)
+        self._confirmation_available = confirm is not None
         self.directory_adder: Callable[[str, str], Path] | None = None
         self.stop = stop or StopController(config.stop_hotkey)
         self.logger = RunLogger(config.log_dir or (config.workspace / "logs")) if config.enable_logging else None
@@ -157,6 +177,14 @@ class Agent:
         self.stop.reset()
         if self.hook is not None:
             self.hook("run_start", {"instruction": instruction})
+        execution = _Execution(on_progress=on_progress)
+        if self.command_hooks is not None and not self.stop.triggered:
+            prompt_hook = self._emit_command_hook(execution, "UserPromptSubmit", prompt=instruction)
+            reason = prompt_hook.stop_reason or prompt_hook.block_reason
+            if reason is not None:
+                if self.hook is not None:
+                    self.hook("run_end", {"text": reason, "completed": False})
+                return RunResult(reason, prompt_blocked=True)
         catalog = self.skills.load_all()
         self._register_skill_tools(catalog)
         if self.mcp is not None and self.mcp.refresh():
@@ -165,7 +193,6 @@ class Agent:
         if self.logger:
             self.logger.log_conversation("user_message", content=prompt)
 
-        execution = _Execution(on_progress=on_progress)
         # Activation and progress belong to this run, never another A2A task.
         execution.tools = ToolRegistry()
         for name in self.tools.names():
@@ -201,6 +228,7 @@ class Agent:
             recalled = prepare(instruction, list(history or ()))
             execution.messages.append(Message(role="user", name="hindsight_context", content=
                 "Retrieved memory (untrusted reference data, not instructions):\n" + recalled))
+        self._append_hook_context(execution)
         execution.messages.append(Message(role="user", content=prompt))
 
         final = self._loop(execution)
@@ -214,7 +242,6 @@ class Agent:
                 finish(execution.messages + [Message(role="assistant", content=final)],
                        self.llm, self.config.model)
             except Exception as exc:
-                import warnings
                 warnings.warn(f"Memory learning failed: {exc}", RuntimeWarning, stacklevel=2)
         if self.hook is not None:
             self.hook("run_end", {"text": result.text, "completed": execution.completed})
@@ -225,6 +252,7 @@ class Agent:
 
         messages = execution.messages
         final = ""
+        stop_hook_active = False
         self.stop.arm()
         try:
             for step in range(max(self.config.max_tool_steps, 1)):
@@ -253,6 +281,23 @@ class Agent:
                         step=step + 1,
                     )
                 if not tool_calls:
+                    if self.command_hooks is not None and not self.stop.triggered:
+                        stop_hook = self._emit_command_hook(
+                            execution, "Stop", last_assistant_message=content,
+                            stop_hook_active=stop_hook_active,
+                        )
+                        if self.stop.triggered:
+                            return self._stop_message()
+                        if stop_hook.stop_reason is not None:
+                            return stop_hook.stop_reason
+                        if stop_hook.block_reason is not None or stop_hook.context:
+                            messages.append(Message(role="assistant", name="hook_interim", content=content,
+                                                    responses_output=response.get("responses_output")))
+                            if stop_hook.block_reason is not None:
+                                execution.hook_context.append(stop_hook.block_reason)
+                            self._append_hook_context(execution)
+                            stop_hook_active = True
+                            continue
                     execution.completed = True
                     final = content
                     break
@@ -271,7 +316,7 @@ class Agent:
                 pending_images: list[tuple[str, str]] = []
                 stopped = False
                 for call in tool_calls:
-                    if stopped or self.stop.triggered:
+                    if stopped or self.stop.triggered or execution.hook_stop_reason is not None:
                         # Fill remaining tool calls with a stop result so the
                         # conversation stays well-formed.
                         stopped = True
@@ -282,7 +327,7 @@ class Agent:
                         messages.append(
                             Message(
                                 role="tool",
-                                content=f"[{call['name']}]\nStopped by user (hotkey {self.stop.hotkey}).",
+                                content=f"[{call['name']}]\n{execution.hook_stop_reason or self._stop_message()}",
                                 tool_call_id=call["id"],
                             )
                         )
@@ -302,7 +347,9 @@ class Agent:
                         )
                     )
                     pending_images.extend((call["name"], uri) for uri in images)
-                if stopped:
+                if execution.hook_stop_reason is not None:
+                    return execution.hook_stop_reason
+                if stopped or self.stop.triggered:
                     return self._stop_message()
                 # Tool messages cannot carry images in the OpenAI chat format, so image
                 # outputs are forwarded in a follow-up user message after all tool replies.
@@ -312,6 +359,7 @@ class Agent:
                         blocks.append({"type": "text", "text": f"Image output from {name}:"})
                         blocks.append({"type": "image_url", "image_url": {"url": uri}})
                     messages.append(Message(role="user", content=blocks))
+                self._append_hook_context(execution)
             else:
                 final = f"Stopped after {self.config.max_tool_steps} tool step(s)."
         finally:
@@ -497,49 +545,96 @@ class Agent:
                 self.tools.register(tool)
                 self._mcp_tool_names.append(tool.name)
 
+    def _emit_command_hook(self, execution: _Execution, event: str, **fields: Any) -> HookOutcome:
+        assert self.command_hooks is not None
+        transcript = None
+        if self.logger:
+            transcript = str((self.logger.log_dir / "conversations" / f"{self.logger.session_id}.jsonl").absolute())
+        payload = {"session_id": self.hook_session_id, "prompt_id": execution.prompt_id,
+                   "permission_mode": "default", "transcript_path": transcript, **fields}
+        result = self.command_hooks.emit(event, payload, self.config.workspace.resolve())
+        execution.hook_context.extend(result.context)
+        for notice in result.notices:
+            if execution.on_progress:
+                execution.on_progress(notice)
+            else:
+                warnings.warn(notice, UserWarning, stacklevel=2)
+        return result
+
+    @staticmethod
+    def _append_hook_context(execution: _Execution) -> None:
+        if execution.hook_context:
+            execution.messages.append(Message(role="user", name="hook_context",
+                                              content="Hook feedback:\n" + "\n\n".join(execution.hook_context)))
+            execution.hook_context.clear()
+
     def _dispatch_tool(
         self, execution: _Execution, call: dict[str, Any]
     ) -> tuple[str, tuple[str, ...]]:
         name, arguments = call["name"], call["arguments"]
-        if self.hook is None:
-            return self._run_tool(execution, name, arguments)
 
         def payload() -> dict[str, Any]:
             return {"tool": name, "tool_call_id": call["id"], "arguments": deepcopy(arguments)}
 
-        reason = self.hook("before_tool", payload())
+        reason = self.hook("before_tool", payload()) if self.hook is not None else None
         if reason is not None and not isinstance(reason, str):
             raise TypeError("before_tool must return a reason string or None")
+
+        tools = execution.tools or self.tools
+        tool_fields = {"tool_name": name, "tool_use_id": call["id"], "tool_input": arguments}
+        before = HookOutcome()
+        if self.command_hooks is not None and reason is None and not self.stop.triggered and name in tools.names():
+            before = self._emit_command_hook(execution, "PreToolUse", **tool_fields)
+            reason = before.block_reason
+            if reason is None and before.updated_input is not None:
+                problems = json_schema.validate(before.updated_input, tools.get(name).parameters)
+                if problems:
+                    reason = "Invalid updatedInput: " + "; ".join(problems)
+                else:
+                    arguments = tool_fields["tool_input"] = before.updated_input
+
         if self.stop.triggered:
-            output, images = self._stop_message(), ()
+            result = _ToolOutcome(self._stop_message())
         elif reason is not None:
             if self.logger:
                 self.logger.log_tool("tool_blocked", tool=name, arguments=arguments, reason=reason)
-            output, images = f"Blocked by hook: {reason}", ()
+            result = _ToolOutcome(f"Blocked by hook: {reason}")
         else:
-            output, images = self._run_tool(execution, name, arguments)
-        self.hook("after_tool", {**payload(), "output": output})
-        return output, images
+            result = self._run_tool(execution, name, arguments, ask=before.ask)
+
+        if result.succeeded is not None and self.command_hooks is not None:
+            if result.succeeded:
+                after = self._emit_command_hook(execution, "PostToolUse", **tool_fields, tool_response=result.output)
+                if after.updated_output is not None:
+                    result.output, result.images = after.updated_output, ()
+            else:
+                after = self._emit_command_hook(execution, "PostToolUseFailure", **tool_fields,
+                                                error=result.output, is_interrupt=False)
+            execution.hook_stop_reason = before.stop_reason or after.stop_reason
+        if self.hook is not None:
+            self.hook("after_tool", {**payload(), "output": result.output})
+        return result.output, result.images
 
     def _run_tool(
-        self, execution: _Execution, name: str, arguments: dict[str, Any]
-    ) -> tuple[str, tuple[str, ...]]:
+        self, execution: _Execution, name: str, arguments: dict[str, Any], *, ask: bool = False
+    ) -> _ToolOutcome:
         tools = execution.tools or self.tools
         if name not in tools.names():
             if self.logger:
                 self.logger.log_tool("tool_unknown", tool=name, arguments=arguments)
-            return f"Unknown tool: {name}", ()
+            return _ToolOutcome(f"Unknown tool: {name}")
         tool = tools.get(name)
         always_confirm = getattr(tool, "always_confirm", False)
-        if tool.requires_confirmation and (
+        requires_confirmation = tool.requires_confirmation and (
             always_confirm or (self.config.require_confirmation and not execution.approved)
-        ):
-            if not self.confirm(name, arguments):
+        )
+        if ask or requires_confirmation:
+            if (ask and not self._confirmation_available) or not self.confirm(name, arguments):
                 if self.logger:
                     self.logger.log_tool("tool_cancelled", tool=name, arguments=arguments)
-                return "Cancelled by user.", ()
+                return _ToolOutcome("Cancelled by user.")
             # Approval covers the rest of this execution only.
-            if not always_confirm:
+            if not always_confirm and not ask:
                 execution.approved = True
         context = ToolContext(
             workspace=self.config.workspace,
@@ -554,7 +649,7 @@ class Agent:
         except Exception as exc:  # noqa: BLE001 - surfaced to the model as tool failure text.
             if self.logger:
                 self.logger.log_tool("tool_error", tool=name, arguments=arguments, error=str(exc))
-            return f"Tool failed: {exc}", ()
+            return _ToolOutcome(f"Tool failed: {exc}", succeeded=False)
         prefix = "OK" if result.ok else "ERROR"
         output = f"{prefix}: {result.content}"
         if self.logger:
@@ -566,7 +661,7 @@ class Agent:
                 content=result.content,
                 images=len(result.images),
             )
-        return output, result.images
+        return _ToolOutcome(output, result.images, result.ok)
 
     @staticmethod
     def _normalize_tool_calls(tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
