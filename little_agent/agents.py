@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -59,6 +59,15 @@ def _safe_child(root: Path, name: str) -> Path:
     return child
 
 
+def _profile_path(value: object, config_path: Path, field: str) -> Path:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{config_path}: {field} must be a nonempty path string")
+    try:
+        return (config_path.parent / Path(value).expanduser()).resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"{config_path}: invalid {field}: {exc}") from exc
+
+
 @dataclass(slots=True)
 class AgentProfile:
     name: str
@@ -79,6 +88,8 @@ class AgentProfile:
     # ``builtin`` marks the virtual "default" agent (the whole library); it has
     # no agent.json on disk and loads every skill in the library.
     builtin: bool = False
+    workspace: Path | None = None
+    skill_dirs: tuple[Path, ...] | None = None
 
     @property
     def own_skills_dir(self) -> Path:
@@ -87,6 +98,8 @@ class AgentProfile:
     def skill_roots(self) -> list[Path]:
         """Directories to load skills from, most specific first."""
 
+        if self.skill_dirs is not None:
+            return list(self.skill_dirs)
         if self.builtin:
             return [self.library_dir]
         roots = [self.own_skills_dir]
@@ -94,7 +107,15 @@ class AgentProfile:
             roots.append(self.library_dir)
         return roots
 
+    def workspace_config(self, config: AgentConfig) -> AgentConfig:
+        """Apply this operator-configured default before authorizing task grants."""
+        if self.workspace is None:
+            return config
+        return replace(config, workspace=self.workspace)
+
     def skill_names(self) -> set[str] | None:
+        if self.skill_dirs == ():
+            return set()
         return set(self.skills) if self.skills is not None else None
 
     def enabled_skills(self) -> list[str]:
@@ -104,7 +125,7 @@ class AgentProfile:
         wanted = self.skill_names()
         wanted = {n.replace("_", "-") for n in wanted} if wanted is not None else None
         for root in self.skill_roots():
-            if not root.exists():
+            if not root.is_dir():
                 continue
             for path in root.iterdir():
                 if not path.is_dir() or not (path / "SKILL.md").exists():
@@ -158,6 +179,10 @@ def load_profile(agents_dir: Path, name: str, library_dir: Path | None = None) -
     max_steps = data.get("max_tool_steps")
     confirm = data.get("require_confirmation")
     mcp_servers = data.get("mcp_servers")
+    workspace = data.get("workspace")
+    skill_dirs = data.get("skill_dirs")
+    if skill_dirs is not None and not isinstance(skill_dirs, list):
+        raise ValueError(f"{config_path}: skill_dirs must be a list of paths")
     return AgentProfile(
         name=str(data.get("name") or directory.name),
         dir=directory,
@@ -171,6 +196,9 @@ def load_profile(agents_dir: Path, name: str, library_dir: Path | None = None) -
         mcp_servers=(
             [str(item) for item in mcp_servers] if isinstance(mcp_servers, list) else None
         ),
+        workspace=_profile_path(workspace, config_path, "workspace") if workspace is not None else None,
+        skill_dirs=(tuple(dict.fromkeys(_profile_path(path, config_path, "skill_dirs") for path in skill_dirs))
+                    if skill_dirs is not None else None),
     )
 
 

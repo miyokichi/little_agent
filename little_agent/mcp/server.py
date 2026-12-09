@@ -130,11 +130,12 @@ class McpAgentServer:
         allow_any_path: bool = False,
         agent_factory: Any = None,
     ) -> None:
-        self.config = config
+        self._base_config = config
+        self.config = profile.workspace_config(config)
         self.profile = profile
         self.out = out
         self.auto_approve = auto_approve
-        self.grant_policy = GrantPolicy.from_config(config, allow_any=allow_any_path)
+        self.grant_policy = GrantPolicy.from_config(self.config, allow_any=allow_any_path)
         self._agent_factory = agent_factory or self._build_agent
         self._write_lock = threading.Lock()
         self._calls: dict[Any, _CancelFlag] = {}
@@ -231,16 +232,13 @@ class McpAgentServer:
     # --- the tool ------------------------------------------------------------
 
     def _build_agent(self, grant: WorkGrant, stop: _CancelFlag):
-        task_config = grant.apply(self.config)
-        task_config.workspace.mkdir(parents=True, exist_ok=True)
-
         def confirm(tool_name: str, _arguments: dict[str, Any]) -> bool:
             if self.auto_approve:
                 return True
             print(f"[mcp] denied '{tool_name}' (needs confirmation; no human at this server).")
             return False
 
-        return build_agent(task_config, self.profile, confirm, stop)
+        return build_agent(self._base_config, self.profile, confirm, stop, grant=grant)
 
     def _call(self, request_id: Any, arguments: dict[str, Any], flag: _CancelFlag) -> None:
         try:
@@ -345,8 +343,9 @@ def run(args: argparse.Namespace) -> None:
     server = McpAgentServer(
         config, profile, protocol_out, auto_approve=auto_approve, allow_any_path=allow_any_path
     )
+    server.config.workspace.mkdir(parents=True, exist_ok=True)
     print(
-        f"[mcp] serving agent '{profile.name}' over stdio (workspace {config.workspace}; "
+        f"[mcp] serving agent '{profile.name}' over stdio (workspace {server.config.workspace}; "
         f"confirmation-required tools {'auto-approved' if auto_approve else 'denied'})",
         file=sys.stderr,
     )

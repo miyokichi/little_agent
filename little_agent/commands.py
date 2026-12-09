@@ -324,6 +324,7 @@ def _cmd_config(ctx: CommandContext, args: str) -> DispatchResult:
         "Configuration:",
         f"  model              : {config.model}",
         f"  workspace          : {config.workspace}",
+        f"  skill_dirs         : {_paths_text(ctx.agent.skills.roots)}",
         f"  readable_paths     : {_paths_text(config.readable_paths)}",
         f"  writable_paths     : {_paths_text(config.writable_paths)}",
         f"  require_confirmation: {config.require_confirmation}",

@@ -29,7 +29,7 @@ from little_agent.a2a.grant import GrantPolicy, WorkGrant
 from little_agent.a2a.models import agent_card, agent_skill
 from little_agent.a2a.server import DEFAULT_PORT, A2AService, serve
 from little_agent.agents import AgentProfile
-from little_agent.config import AgentConfig, describe_skill_library
+from little_agent.config import AgentConfig
 from little_agent.factory import build_agent
 from little_agent.skills.loader import SkillLoader
 
@@ -91,9 +91,7 @@ def build_service(
     def agent_factory(depth: int, stop: Any, grant: WorkGrant):
         # One fresh agent per task: its own context, its own stop controller, the
         # workspace and paths this task was granted, and no persistent memory.
-        task_config = grant.apply(config)
-        task_config.workspace.mkdir(parents=True, exist_ok=True)
-        return build_agent(task_config, profile, confirm, stop, depth=depth)
+        return build_agent(config, profile, confirm, stop, depth=depth, grant=grant)
 
     card = agent_card(
         name=f"little-agent/{profile.name}",
@@ -107,7 +105,7 @@ def build_service(
         card,
         agent_factory,
         token=token,
-        grant_policy=GrantPolicy.from_config(config, allow_any=allow_any_path),
+        grant_policy=GrantPolicy.from_config(profile.workspace_config(config), allow_any=allow_any_path),
     )
 
 
@@ -159,6 +157,8 @@ def run(args: argparse.Namespace) -> None:
     config = with_cli_paths(config, args.readable_path, args.writable_path)
     config.workspace.mkdir(parents=True, exist_ok=True)
     profile = agents.resolve_active(config, args.agent)
+    workspace = profile.workspace_config(config).workspace
+    workspace.mkdir(parents=True, exist_ok=True)
     token = os.getenv("LITTLE_AGENT_A2A_TOKEN") or None
     auto_approve = args.auto_approve or _env_flag("LITTLE_AGENT_A2A_AUTO_APPROVE")
     allow_any_path = args.allow_any_path or _env_flag("LITTLE_AGENT_A2A_ALLOW_ANY_PATH")
@@ -177,8 +177,8 @@ def run(args: argparse.Namespace) -> None:
     print(f"Agent Card: http://{args.host}:{args.port}/.well-known/agent-card.json")
     print(f"Auth: {'bearer token required' if token else 'none'}")
     print(f"Confirmation-required tools: {'auto-approved' if auto_approve else 'denied'}")
-    print(f"Workspace: {config.workspace}")
-    print(f"Skills: {describe_skill_library(config)}")
+    print(f"Workspace: {workspace}")
+    print("Skill directories: " + (", ".join(map(str, profile.skill_roots())) or "none"))
     warning = SkillLoader(
         [root.resolve() for root in profile.skill_roots()], names=profile.skill_names()
     ).warning()

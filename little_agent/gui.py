@@ -325,7 +325,7 @@ def launch(args) -> None:
     names = [agents.DEFAULT_AGENT_NAME, *agents.list_agents(config.agents_dir)]
 
     def factory(confirm):
-        memory = build_memory_store(config, enabled=not args.no_memory)
+        memory = build_memory_store(profile.workspace_config(config), enabled=not args.no_memory)
         return build_chat_context(config, profile, confirm, stop, memory)
 
     try:

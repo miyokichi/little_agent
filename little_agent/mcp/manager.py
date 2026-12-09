@@ -219,15 +219,14 @@ _shared: dict[tuple[Any, ...], McpManager] = {}
 _shared_lock = threading.Lock()
 
 
-def shared_manager(config: "AgentConfig") -> McpManager:
+def shared_manager(config: "AgentConfig", *, scope_workspace: bool = False) -> McpManager:
     """The manager for this set of ``mcp.json`` files, created on first use.
 
-    Keyed on the files alone: an A2A task granted another workspace reuses the
-    servers the process already started rather than starting a second copy.
-    Their working directory and roots are those of the first configuration.
+    An explicit profile workspace gets its own connection set and stdio cwd.
+    Tasks with temporary grants use the connections of their served profile.
     """
 
-    key = tuple(config.mcp_config_paths)
+    key = (config.mcp_config_paths, config.workspace if scope_workspace else None)
     with _shared_lock:
         manager = _shared.get(key)
         if manager is None:

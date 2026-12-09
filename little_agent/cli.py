@@ -24,7 +24,7 @@ from typing import Any
 from little_agent import agents
 from little_agent.a2a import serve as a2a_serve
 from little_agent.commands import CommandContext, CommandRegistry
-from little_agent.config import AgentConfig, describe_skill_library
+from little_agent.config import AgentConfig
 from little_agent.control import StopController
 from little_agent.factory import build_agent
 from little_agent.mcp import server as mcp_server
@@ -108,17 +108,16 @@ def chat(args: argparse.Namespace) -> None:
     config.workspace.mkdir(parents=True, exist_ok=True)
     stop = StopController(config.stop_hotkey)
     confirm = _make_confirm(config.stop_hotkey)
-    memory = build_memory_store(config, enabled=not args.no_memory)
-
     profile = _select_profile_at_launch(config, args.agent)
+    memory = build_memory_store(profile.workspace_config(config), enabled=not args.no_memory)
     ctx = build_chat_context(config, profile, confirm, stop, memory)
     session = ctx.session
     agent = ctx.agent
 
     mode = "OpenAI" if config.openai_api_key else "local fallback"
     print(f"Little Agent ({mode})")
-    print(f"Workspace: {config.workspace}")
-    print(f"Skills: {describe_skill_library(config)}")
+    print(f"Workspace: {agent.config.workspace}")
+    print("Skill directories: " + (", ".join(map(str, agent.skills.roots)) or "none"))
     print(f"Active agent: {ctx.active_agent}")
     print(f"Memory: {memory.describe()}")
     if agent.mcp is not None:

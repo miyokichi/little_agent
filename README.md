@@ -475,7 +475,9 @@ agents/                     # 各エージェント（.gitignore 対象。運用
   "name": "observer",
   "description": "観測結果の解釈だけを行うエージェント",
   "model": null,
-  "skills": ["datetime", "file_manager"],
+  "workspace": "../../projects/observations",
+  "skill_dirs": ["skills", "../../shared/skills"],
+  "skills": ["datetime", "file-manager"],
   "core_tools": ["read_file", "list_dir"],
   "max_tool_steps": null,
   "require_confirmation": null,
@@ -483,12 +485,16 @@ agents/                     # 各エージェント（.gitignore 対象。運用
 }
 ```
 
-- `skills` … ライブラリ（上の探索順序で決まる場所）から名前で選ぶ。省略した場合は `agents/<name>/skills/` に置いたフォルダがそのまま有効になります。両方ある場合はエージェント自身のフォルダが優先されます。
+- `workspace` … ファイル操作やシェルの実行に使う作業ディレクトリ。省略時は `LITTLE_AGENT_WORKSPACE`。必要なディレクトリは起動時に作成します。A2A・MCPではここを作業先の既定に使い、承認されたタスク単位のworkspace指定を優先します。
+- `skill_dirs` … `SKILL.md` を持つSkillフォルダが入った検索先の一覧。上から順に検索し、同名Skillは先に見つかったものを使います。指定するとこの一覧を使用し、`[]` を指定するとSkillの読み込みを無効にします。
+- `skills` … Skill名の許可リスト。`skill_dirs` がある場合は、その検索先のSkillを絞り込みます。`skill_dirs` が省略された場合は従来どおり、`agents/<name>/skills/` を優先し、`skills` に指定した名前は共有ライブラリからも探します。両方を省略した場合はエージェント自身の `skills/` にあるSkillを使います。
 - `core_tools` … Core Toolの許可リスト。省略で全Core Tool有効。`delegate_task` / `delegate_tasks` もこのリストで制御できるので、**委譲機能はRuntimeに常に存在し、使わせるかはProfileが決める**構成になります。
 - `mcp_servers` … `mcp.json` で定義したMCPサーバのうち、このエージェントが使ってよいものの名前。**省略すると使いません**（MCPサーバはワークスペースの外に手が届くので、プロファイルごとに明示的にopt-inします）。
 - `description` と有効なSkillは、A2A Agent Card の説明・`skills` としてそのまま公開されます。
 
 組み込みの `default` エージェント（予約名。`library` / `none` / `-` も同義）はライブラリ全体＋全Core Tool＋`mcp.json` の全MCPサーバを意味します。何も指定しなければこれで動きます。
+
+`workspace` と `skill_dirs` は絶対パス・`~`・相対パスを使用できます。相対パスは `agent.json` のあるフォルダが基準です。CLIの `/agent` やGUIで切り替えると、作業先とSkillが切り替わります。現在の指定は `/config` で確認できます。会話履歴とメモリストアはチャット内で共有され、ファイルメモリは起動時に選んだエージェントのworkspaceに保存されます。
 
 エージェント名は `LITTLE_AGENT_AGENT` または `--agent <name>` で選びます。
 
