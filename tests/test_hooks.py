@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 from importlib import import_module
 from unittest.mock import Mock
@@ -10,6 +11,7 @@ from little_agent.hooks import load_hook
 from little_agent.skills.loader import SkillLoader
 from test_directories import Replies, batch, tool
 from test_launch import _config
+from test_skill_spec import calls, make_skill
 
 
 def test_hook_can_block_one_call_and_preserves_normal_confirmation(tmp_path):
@@ -70,6 +72,46 @@ def test_load_configured_hook(tmp_path, monkeypatch):
     agent = Agent(AgentConfig.from_env(), SkillLoader([]), llm=Replies({"content": "ok"}))
     agent.run("hello")
     assert import_module("sample_hook").events == ["run_start", "run_end"]
+
+
+def test_standard_skill_selection_and_resource_reads_use_the_hooked_runtime(tmp_path):
+    library = tmp_path / "skills"
+    skill = make_skill(library, body="Read the reference before drawing a conclusion.")
+    references = skill / "references"
+    references.mkdir()
+    (references / "shape.md").write_text("Confirmed sidewall geometry.", encoding="utf-8")
+    (references / "private.md").write_text("Do not disclose this text.", encoding="utf-8")
+    events = []
+
+    def hook(event, payload):
+        events.append((event, payload))
+        if event == "before_tool" and payload["arguments"].get("path") == "references/private.md":
+            return "private reference"
+
+    llm = Mock()
+    llm.complete.side_effect = [
+        {"content": '{"skills": ["via-analysis"]}'},
+        calls(("read_skill", {"name": "via-analysis", "path": "references/private.md"}),
+              ("read_skill", {"name": "via-analysis", "path": "references/shape.md"})),
+        {"content": "Compared the geometry."},
+    ]
+    agent = Agent(_config(tmp_path), SkillLoader(library), llm=llm, hook=hook)
+    assert agent.run("Check applicability").text == "Compared the geometry."
+
+    selection, execution, final = llm.complete.call_args_list
+    catalog = json.loads(selection.args[1][1].content)["catalog"]
+    assert catalog == [{"id": "via-analysis", "name": "via-analysis",
+                        "description": "Compare via geometry and model applicability."}]
+    assert "Read the reference before drawing a conclusion." in execution.args[1][0].content
+    replies = [message.content for message in final.args[1] if message.role == "tool"]
+    assert len(replies) == 2
+    assert "Blocked by hook: private reference" in replies[0]
+    assert "Confirmed sidewall geometry." in replies[1]
+    assert all("Do not disclose this text." not in reply for reply in replies)
+    assert [event for event, _ in events] == [
+        "run_start", "before_tool", "after_tool", "before_tool", "after_tool", "run_end"
+    ]
+    assert events[-1][1] == {"text": "Compared the geometry.", "completed": True}
 
 
 @pytest.mark.parametrize("spec", ["missing_separator", "little_agent:missing", "sys:version"])
