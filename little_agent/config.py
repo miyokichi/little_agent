@@ -41,14 +41,17 @@ def resolve_skill_library(raw: str | None, workspace: Path) -> Path:
     1. ``LITTLE_AGENT_SKILL_LIBRARY_DIR`` when set — an explicit choice always
        wins, and is honoured even if it does not exist yet (so a typo surfaces
        as an empty library rather than being silently ignored).
-    2. ``<workspace>/skills`` when that directory exists — a project may carry
-       its own library.
-    3. The built-in library shipped with the package.
+    2. ``<workspace>/.agents/skills`` for cross-client interoperability.
+    3. ``<workspace>/skills`` for existing project libraries.
+    4. The built-in library shipped with the package.
     """
 
     if raw and raw.strip():
         path = Path(raw.strip()).expanduser()
         return (path if path.is_absolute() else workspace / path).resolve()
+    interoperable = (workspace / ".agents" / "skills").resolve()
+    if interoperable.is_dir():
+        return interoperable
     workspace_library = (workspace / "skills").resolve()
     if workspace_library.is_dir():
         return workspace_library
@@ -64,7 +67,7 @@ def describe_skill_library(config: "AgentConfig") -> str:
 
     if config.skill_library_dir == builtin_skills_dir():
         origin = "built-in"
-    elif config.skill_library_dir == (config.workspace / "skills").resolve():
+    elif config.skill_library_dir in {(config.workspace / "skills").resolve(), (config.workspace / ".agents" / "skills").resolve()}:
         origin = "workspace"
     else:
         origin = "configured"
@@ -112,6 +115,12 @@ class AgentConfig:
     # mcp.json files defining MCP servers, merged in order (later names win).
     # Empty means no MCP servers at all.
     mcp_config_paths: tuple[Path, ...] = ()
+    api_mode: str = "chat_completions"
+    hook: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.api_mode not in {"chat_completions", "responses"}:
+            raise ValueError("LITTLE_AGENT_API_MODE must be chat_completions or responses.")
 
     @classmethod
     def from_env(cls) -> "AgentConfig":
@@ -162,6 +171,7 @@ class AgentConfig:
             require_confirmation=_as_bool(os.getenv("LITTLE_AGENT_REQUIRE_CONFIRMATION"), True),
             openai_api_key=os.getenv("OPENAI_API_KEY") or None,
             openai_base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+            api_mode=os.getenv("LITTLE_AGENT_API_MODE", "chat_completions").strip().lower(),
             max_tool_steps=int(os.getenv("LITTLE_AGENT_MAX_TOOL_STEPS", "5")),
             enable_logging=_as_bool(os.getenv("LITTLE_AGENT_ENABLE_LOGGING"), True),
             log_dir=log_dir,
@@ -186,4 +196,5 @@ class AgentConfig:
                 1, int(os.getenv("LITTLE_AGENT_MAX_PARALLEL_DELEGATIONS", "4"))
             ),
             mcp_config_paths=tuple(dict.fromkeys((global_mcp, project_mcp))),
+            hook=os.getenv("LITTLE_AGENT_HOOK", "").strip() or None,
         )

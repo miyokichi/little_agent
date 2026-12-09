@@ -36,7 +36,7 @@ Runtime 自身は実行の間に何も持ち越しません。会話を続けた
 - OS: Windowsを主対象
 - Python: 3.10以上
 - Shell tool: PowerShell
-- LLM: OpenAI互換 Chat Completions API
+- LLM: OpenAI互換 Chat Completions / Responses API
 - HTTP client: Python標準ライブラリの `urllib`（OpenAI SDK不使用、A2Aサーバも `http.server`）
 - APIキーがない場合: 簡易ローカルフォールバックで日時取得やディレクトリ一覧のみ試せます
 
@@ -60,11 +60,27 @@ LITTLE_AGENT_MODEL=local-model-name
 
 注意: このAgentはTool実行のために `tools` / `tool_calls` を使います。互換API側がtool callingに対応していない場合、通常の返答はできてもTool実行は動かない可能性があります。
 
+Responses APIを使う場合は `.env` に `LITTLE_AGENT_API_MODE=responses` を設定し、Agentを再起動してください。省略時は従来の `chat_completions` です。`/config` で使用中の `api_mode` を確認できます。
+
+```text
+OPENAI_API_KEY=dummy
+OPENAI_BASE_URL=http://192.168.11.12:8080/v1
+LITTLE_AGENT_MODEL=qwen3.8-flash-next
+LITTLE_AGENT_API_MODE=responses
+```
+
+Responsesモードでは `/v1/responses` にアクセスします。回答・画像入力・複数の関数呼び出しに対応し、Tool結果を送信して最終回答まで処理を続けます。reasoningは回答として表示せず、同一実行内の後続リクエストに引き継ぎます。サーバー保存や `previous_response_id` に依存せず、`store=false` で必要な履歴を毎回送信します。サーバー側にも関数呼び出しへの対応が必要です。
+
+CLI・GUIのチャットでは、ツール呼び出しに添えられた文章とツール実行の通知を、最終回答を待たずに表示します。CLIでは `[進捗]` が付き、GUIでは処理中の会話へ順次追加されます。どちらのAPIモードでも利用でき、エージェントの切り替え後やカスタムコマンドからの実行にも適用されます。
+
+AIはチャット専用の `report_progress` ツールで途中報告だけを行い、その後の作業を続けることもできます。通常の文章だけの応答は最終回答または確認質問として終了します。報告にも `LITTLE_AGENT_MAX_TOOL_STEPS` の回数を使うため、長い作業では必要に応じて上限を増やしてください。reasoningは表示しません。文字単位のストリーミングではなく、各AI応答の受信後に途中報告を表示します。
+
 ## 起動モード
 
 ```powershell
 little-agent chat                                   # 対話。永続memoryあり
 little-agent chat --no-memory                       # 対話。永続memoryなし
+little-agent gui                                    # Python/TkinterのChat UI
 little-agent serve-a2a --agent observer --port 8801 # A2Aサーバとして公開
 little-agent serve-mcp --agent observer             # MCPサーバ（stdio）として公開
 ```
@@ -92,15 +108,31 @@ little-agent serve-mcp --agent observer             # MCPサーバ（stdio）と
 
 ## Agent execution
 
-`agent.run()` の1回が、独立した1回の実行です。
+チャットの1ターン、A2Aの1タスク、MCP経由で受けた1件の依頼は、共通の `Agent.run()` で処理します。図の青い枠は、フックを登録したときにコールバックが呼ばれる位置です。
 
-```text
-instruction + context + history + Agent Profile(Skills/Tools) + Memory
-        ↓
-     Agent Loop（LLM → tool_calls → Tool実行 → tool result → …）
-        ↓
-      Result
+```mermaid
+flowchart TD
+    entry["Chat（CLI・GUI） / A2A / MCP"] --> start["Agent.run() · 停止状態をリセット"]
+    start --> start_hook["run_start"]
+    start_hook --> prepare["MCPツールの更新確認・Skill選択<br/>依頼、履歴、必要に応じてMemoryからメッセージを組み立てる"]
+    prepare --> step{"次のステップに進める？"}
+    step -->|進める| llm["LLMにメッセージとツール定義を送る"]
+    step -->|停止要求・上限到達| result["RunResultを作成<br/>output_schema指定時はJSONを検証"]
+    llm --> calls{"ツール呼び出しがある？"}
+    llm -->|リクエスト失敗| result
+    calls -->|ない・最終回答| result
+    calls -->|ある| tools["呼び出しごとに before_tool → 結果の確定 → after_tool<br/>ツール結果をメッセージに追加"]
+    tools -->|呼び出しの処理後| step
+    tools -->|処理中に停止| result
+    result -->|JSON検証に失敗| error["StructuredOutputError"]
+    result -->|結果を作成できた| memory["最終回答に到達し、対応するMemoryがあれば実行後処理"]
+    memory --> end_hook["run_end"]
+    end_hook --> done["呼び出し元に結果を返す"]
+    classDef hook fill:#dbeafe,stroke:#2563eb,color:#1e3a8a
+    class start_hook,tools,end_hook hook
 ```
+
+ツール呼び出しを含む応答が返ると、エージェントはその応答に含まれる呼び出しを順番に処理し、結果をまとめて次のLLMリクエストに渡します。ステップ上限はこのループでのLLM呼び出し回数に適用されます。同じ応答に複数のツール呼び出しがあっても1ステップです。ツール単位の処理は [実行フック](#実行フック) を参照してください。
 
 ```python
 from little_agent.agent import Agent
@@ -182,6 +214,31 @@ writable  = workspace + LITTLE_AGENT_WRITABLE_PATHS
 - 到達できる範囲は、そのまま**A2Aで他エージェントに渡せる範囲**になります（[workspace / allowed_paths](#ワークの受け渡し先を指定するworkspace--allowed_paths)）。書けるパスは作業場所として、読めるパスは参照用として渡せます。
 - 有効な範囲は system prompt にも出るので、モデルは自分がどこまで触れるかを知った上で動きます。
 
+### 会話中のディレクトリ追加
+
+CLI・GUIのどちらでも、起動し直さずに作業範囲を追加できます。
+
+```text
+/add_directory "D:\projects\追加の作業場所"
+/add_directory --read-only "D:\reference\参考資料"
+```
+
+省略時は読み書き可能です。既存のディレクトリのみ追加でき、相対パスはworkspace基準、
+`~` はホーム基準で解決します。空白・日本語・Windowsのバックスラッシュを含むパスに対応します。
+実際のworkspaceやカレントディレクトリは変更しません。フォルダーを作成するコマンドではありません。
+`/config` で現在の範囲を確認できます。
+
+エージェントからは `add_directory(path, access="read"|"write")` Toolを使えます。
+このToolは、一括承認済み・通常Toolの確認を無効化している場合も、追加ごとに人間に確認します。
+人間が直接入力した `/add_directory` とGUIのフォルダー選択は、その明示操作で範囲を追加します。
+
+追加はその会話の後続Toolに即時反映し、`/agent` 切り替え・`/clear` 後も維持します。
+設定ファイルや環境変数は書き換えず、新しい会話・再起動・他の会話には引き継ぎません。
+Agent Profileの `core_tools` 許可リストでは `add_directory` も制限できます。
+A2A/MCPで実行される非対話タスクは、このToolで自分の権限を拡張できません。
+委譲元のA2Aパス検査には追加分も反映しますが、委譲先の許可範囲は引き続き別途検査します。
+外部MCPサーバの権限・起動設定や、PowerShell/Skillスクリプト自体のOS権限は変更しません。
+
 ## Tool仕様
 
 Toolは `little_agent/tools` に実装します。各Toolは次の属性とメソッドを持ちます。
@@ -196,6 +253,7 @@ Core Tool:
 
 | Tool | 内容 | 確認 |
 | --- | --- | --- |
+| `add_directory` | 対話中のアクセス可能ディレクトリを追加 | 毎回必要（通常の一括承認の対象外） |
 | `list_dir` | ディレクトリ一覧 | 不要 |
 | `read_file` | UTF-8テキストファイルを読む | 不要 |
 | `write_file` | UTF-8テキストファイルを書く | 必要 |
@@ -233,11 +291,11 @@ little_agent/
 │  └─ script_tool.py
 │
 └─ builtin_skills/       # 同梱Skillの実装（データ側／パッケージに同梱）
-   ├─ file_manager/
-   ├─ python_coder/
-   ├─ windows_operator/
-   ├─ excel_file/
-   ├─ ppt_file/
+   ├─ file-manager/
+   ├─ python-coder/
+   ├─ windows-operator/
+   ├─ excel-file/
+   ├─ ppt-file/
    └─ ...
 ```
 
@@ -249,13 +307,14 @@ little_agent/
 
 ```text
 1. LITTLE_AGENT_SKILL_LIBRARY_DIR   … 明示指定。最優先
-2. <workspace>/skills               … そのディレクトリが存在する場合
-3. little_agent/builtin_skills/     … 同梱のBuiltin Skills
+2. <workspace>/.agents/skills       … 共通のAgent Skills配置規約
+3. <workspace>/skills               … 従来のプロジェクト内ライブラリ
+4. little_agent/builtin_skills/      … 同梱のBuiltin Skills
 ```
 
 - **1** は存在しないパスを指していても採用します（typoが黙って無視されず、空ライブラリとして表面化するため）。相対パスはworkspace基準です。
-- **2** はプロジェクト固有のSkillライブラリを持ちたいときに使います。存在しなければ次へ進みます。
-- **3** が既定です。`LITTLE_AGENT_WORKSPACE` を別ディレクトリに向けても、Builtin Skillsはそのまま使えます。
+- **2・3** はプロジェクト固有のSkillライブラリを持ちたいときに使います。存在しなければ次へ進みます。
+- **4** が既定です。`LITTLE_AGENT_WORKSPACE` を別ディレクトリに向けても、Builtin Skillsはそのまま使えます。
 
 起動時にどこから読んだかを表示します。
 
@@ -271,25 +330,66 @@ Skills: D:\shared\skill-library (configured)
 
 ### SKILL.md
 
+[Agent Skills仕様](https://agentskills.io/specification) のYAML frontmatterと自由なMarkdown本文を読み込みます。
+特定の見出し名や `tools.json` は必須ではありません。
+
 ```markdown
-# skill_name
+---
+name: via-analysis
+description: Viaの断面形状と計算モデルの適用可否を確認する。形状比較や抵抗計算の依頼で使用する。
+license: MIT
+compatibility: Requires Python 3.10 or later
+metadata:
+  version: "1.0"
+---
 
-## Description
-Skillの説明。
+# Viaの計算手順
 
-## When to use
-- 発動条件
-
-## Allowed tools
-- 使用してよいTool名
-
-## Instructions
-Agentが従う手順や注意点。
+1. 資料の断面形状を確認する。
+2. [適用条件](references/model.md) を必要に応じて読む。
+3. 不明な条件は人間に確認する。
 ```
 
-Skill選択は軽量なキーワードスコアリングで、実行ごとに instruction + context に対して行われます。
+`name` と `description` は必須です。`name` は親ディレクトリと一致する小文字・数字・ハイフンの
+1〜64文字（連続ハイフン・先頭末尾ハイフンは禁止）、`description` は1〜1024文字です。
+`license`、`compatibility`（1〜500文字）、文字列→文字列の `metadata`、
+空白区切りの文字列 `allowed-tools`（実験的）も読み取ります。
+`allowed-tools` は参照情報であり、Toolの実行権限や人間の確認を自動的に解除しません。
+YAMLはPyYAMLの安全なローダーで解析し、複数行・引用符・コロンを含む値を扱います。
+不正なYAMLや必須情報の欠落は警告してスキップし、名前などの形式上の違反は警告付きで読み込みます。
+
+### 段階的な読み込み
+
+[公式クライアント実装ガイド](https://agentskills.io/client-implementation/adding-skills-support) に沿い、
+まずAgent Profileで利用可能なSkillの名前と説明を、現在の依頼・会話とともに選択用LLMへ渡します。
+選択された最大3件だけの本文を実行時に展開します。APIキーが未設定の場合や選択に失敗した場合は、
+依頼とcontextのキーワード照合で選びます。選択時のトークンもusageに記録します。
+実行中のモデルにはSkillの名前・説明・場所の一覧も渡すため、必要に応じて別のSkillを追加で読み込めます。
+
+1. モデルが必要なSkillを選び `read_skill(name="via-analysis")` を呼ぶと、本文全体と基準ディレクトリを返します。
+2. 本文中の相対参照はSkillディレクトリ基準です。
+   `read_skill(name="via-analysis", path="references/model.md")` で必要なテキスト資料だけを読めます。
+   通常のworkspace外にあるインストール済みSkillも、Skill用の読み取り範囲内で参照できます。
+3. `scripts/`、`references/`、`assets/` などのファイルは一覧だけを示し、内容は先読みしません。
+   `scripts/` の実行は既存の実行Toolを使用し、引き続きホストの許可・確認に従います。
+4. 明示指定や `read_skill` で活性化したSkillはChatSessionが名前を保持し、次の会話ターンでも許可されている本文を再注入します。
+   独立したAgent実行やA2Aタスクには持ち越しません。`/clear` で活性化状態も消します。
+
+人間は `$via-analysis` をメッセージに含めるか、`/skill via-analysis <依頼>` で明示的に活性化できます。
+`/skills <name>` は内容の表示用です。Skillの本文、一覧、任意の `tools.json` はターン開始時に更新します。
+`read_skill` が読めるのはプロファイルで選択されたSkillのファイルだけです。
+パストラバーサルやSkill外に出るsymlinkは拒否し、書き込み権限は追加しません。
+同名Skillの上書きはフォルダー単位で行い、下位のSkillから実行コードだけを混ぜません。
+
+同梱Skillはハイフン区切りの標準名へ移行しています。既存プロファイルの `excel_file` などは
+`excel-file` の別名として受け付けます。旧来の `# name` / `## Description` 形式も
+警告付きで継続して読み込み、本文を省略しません。新規作成・移行時はfrontmatter形式を使用してください。
+`/skills` で解析エラーや上書きの診断情報を確認できます。
 
 ### Skill Script Tool仕様
+
+以下の `tools.json` とJSON入出力プロトコルはLittle Agent独自の任意拡張です。
+標準形式のSkillにこのファイルやプロトコルを要求しません。
 
 Skillは `tools.json` と `scripts/` を持つことで、coreに実装を追加せずにToolを提供できます。
 
@@ -331,24 +431,26 @@ skills/<skill_name>/
 
 | Skill | 内容 |
 | --- | --- |
-| `file_manager` | ファイル探索・読み書き・検索 |
-| `python_coder` | Python実装・調査・実行確認 |
-| `windows_operator` | Windows/PowerShell操作 |
-| `excel_file` | `.xlsx` の読み取りと簡易作成（`read_excel` / `write_excel`） |
-| `ppt_file` | `.pptx` のテキスト読み取りと簡易作成（`read_ppt` / `write_ppt`） |
-| `workspace_harness` | 「1タスク=1フォルダ」のファイルシステム型タスクハーネス。人がエリアを統制し、AIはその中で作業する |
-| `project_manager` | `data/projects.json` による依存関係付きプロジェクト/タスク管理。ローカルWebビューアで人も編集できる |
-| `agent_manager` | Agent Profile（`agents/<name>/agent.json`）の作成・編集 |
-| `skill_creator` | ポータブルSkillの作成、雛形生成、簡易検証（`create_skill` / `validate_skill`） |
+| `file-manager` | ファイル探索・読み書き・検索 |
+| `python-coder` | Python実装・調査・実行確認 |
+| `windows-operator` | Windows/PowerShell操作 |
+| `excel-file` | `.xlsx` の読み取りと簡易作成（`read_excel` / `write_excel`） |
+| `ppt-file` | `.pptx` のテキスト読み取りと簡易作成（`read_ppt` / `write_ppt`） |
+| `grill-to-understand` | Excelや文書を調査し、専門家への質問から読解用Skillを作成 |
+| `grill-to-understand-ppt` | PowerPointの構造・図表・論理を調査し、専門家への質問から読解用Skillを作成 |
+| `workspace-harness` | 「1タスク=1フォルダ」のファイルシステム型タスクハーネス。人がエリアを統制し、AIはその中で作業する |
+| `project-manager` | `data/projects.json` による依存関係付きプロジェクト/タスク管理。ローカルWebビューアで人も編集できる |
+| `agent-manager` | Agent Profile（`agents/<name>/agent.json`）の作成・編集 |
+| `skill-creator` | ポータブルSkillの作成、雛形生成、簡易検証（`create_skill` / `validate_skill`） |
 | `datetime` | 現在日時・曜日・タイムゾーンの取得 |
 | `git` | gitリポジトリの状態確認・差分・コミット |
-| `screen_capture` | PC画面のスクリーンショット取得（Vision対応モデルへ画像を直接渡す） |
-| `computer_use` | マウス/キーボードによるPC操作 |
+| `screen-capture` | PC画面のスクリーンショット取得（Vision対応モデルへ画像を直接渡す） |
+| `computer-use` | マウス/キーボードによるPC操作 |
 | `outlook-email-extractor` | Outlookからのメール抽出 |
 
-Officeファイル系は外部ライブラリなしでOffice Open XMLを扱います（`.xls` / `.ppt` は非対応、読み取りと簡易新規作成が中心）。`screen_capture` は `mss` + `Pillow`、`computer_use` は `pyautogui` が必要です。`project_manager` のビューアは `skills/project_manager/scripts/viewer.py` としてSkillフォルダ内に同梱されています（coreには入っていません）。
+Officeファイル系は外部ライブラリなしでOffice Open XMLを扱います（`.xls` / `.ppt` は非対応、読み取りと簡易新規作成が中心）。`screen-capture` は `mss` + `Pillow`、`computer-use` は `pyautogui` が必要です。`project-manager` のビューアは `skills/project-manager/scripts/viewer.py` としてSkillフォルダ内に同梱されています（coreには入っていません）。
 
-`project_manager` のビューアのポートは `LITTLE_AGENT_VIEWER_PORT`（既定 `8765`）で変えられます。`workspace_harness` は `tasks/`（`LITTLE_AGENT_TASKS_DIR`）と `shared/`（`LITTLE_AGENT_SHARED_DIR`）を使います。リポジトリにサンプルが入っています。これらはworkspace側に作られ、無ければ自動生成されます。
+`project-manager` のビューアのポートは `LITTLE_AGENT_VIEWER_PORT`（既定 `8765`）で変えられます。`workspace-harness` は `tasks/`（`LITTLE_AGENT_TASKS_DIR`）と `shared/`（`LITTLE_AGENT_SHARED_DIR`）を使います。リポジトリにサンプルが入っています。これらはworkspace側に作られ、無ければ自動生成されます。
 
 ## Agent Profile
 
@@ -673,6 +775,32 @@ little-agent chat --no-memory
 
 `>` プロンプトで入力します。**会話は続きます**（前のターンの内容は次のターンでも参照できます）。一方で、Tool実行の途中経過は次のターンには持ち越しません — 残るのはユーザー発言とAgentの最終回答だけです。
 
+### PythonのChat GUI
+
+```powershell
+little-agent gui
+little-agent gui --agent office
+little-agent gui --no-memory
+little-agent gui --readable-path D:\reference --writable-path D:\outputs
+```
+
+標準ライブラリのTkinterを使うローカルのデスクトップアプリです。ブラウザやWebサーバは不要です。
+CLIと同じ `.env`・Agent Profile・ChatSession・MCP・Memoryを使用します。
+`LITTLE_AGENT_MEMORY_BACKEND=hindsight` もそのまま使えます。
+GUI専用のPython依存パッケージはありません。WindowsではPythonのTcl/Tk機能、
+Linuxでは `python3-tk` とデスクトップ環境が必要です。
+
+- 「送信」またはCtrl+Enter（macOSではCommand+Enterも可）で送信、Enterで改行。
+- 上部の選択欄でAgentを切り替え。「フォルダー追加」で作業範囲を追加できます。
+- 「読み取り専用」を選んでから追加すると、参考資料のフォルダーとして登録します。
+- Tool実行の承認はダイアログで行います。`/help` やカスタムスラッシュコマンドも入力できます。
+- 「停止」は停止を要求し、次のTool実行前に止めます。実行中の外部Toolや通信を強制終了するものではありません。
+- 「会話をクリア」は会話の表示と履歴を消します。追加したディレクトリと永続Memoryは維持します。
+- 終了時は処理を止め、既存のMemory保存とMCP/A2Aの終了処理を行います。
+
+LLM・MCP・Memoryの処理は専用スレッドで実行するため、待ち時間もウィンドウ操作が可能です。
+画像Toolの出力はLLMへ従来どおり渡しますが、この簡易UIでは最終回答のテキストを表示します。
+
 ### スラッシュコマンド
 
 `>` プロンプトで `/` から始まる入力は **スラッシュコマンド** として扱われます。
@@ -687,10 +815,12 @@ little-agent chat --no-memory
 | --- | --- | --- |
 | `/help` | `/?` | 全コマンドを説明付きで一覧 |
 | `/exit` | `/quit` | セッション終了（memory ONならここで auto-learning が走る） |
-| `/skills` | | 読み込み済みSkillを一覧（`/skills <name>` で詳細） |
+| `/skills` | | Skill一覧と読み込み診断（`/skills <name>` で詳細） |
+| `/skill <name> [依頼]` | | 指定Skillを明示的に活性化して実行 |
 | `/tools` | | 登録済みToolを一覧 |
 | `/usage` | | 当セッションのtoken累計を表示 |
 | `/config` | | model・workspace・memory状態などの設定を表示 |
+| `/add_directory <path>` | | この会話の作業範囲を追加（`--read-only` で読み取り専用） |
 | `/reload` | | `commands/*.md` を再読込 |
 | `/clear` | | 会話をリセット（永続memoryは消しません） |
 | `/memory` | | 永続memoryの内容を表示（OFFならその旨を表示） |
@@ -716,8 +846,9 @@ description: 指定ファイルをレビューして改善点を優先度付き�
 ### 承認と緊急停止
 
 - **実行内の一括承認**: 確認が必要なToolを最初に実行するとき一度だけ確認し、承認するとその実行の残りは再確認しません（PC操作中にカーソルを奪い合わないため）。
+- `add_directory` Toolだけは、アクセス範囲を広げるため、常に追加ごとの確認が必要です。
 - **緊急停止ホットキー**: エージェントが動作している間だけ有効なグローバルホットキー（既定 `Ctrl+Alt+Q`、`LITTLE_AGENT_STOP_HOTKEY`）。Tool実行の合間で中断します。`pynput` を使うため標準の依存に含まれます。
-- `computer_use` 使用時は、マウスを画面の隅へ動かすと pyautogui の failsafe が即アボートします。
+- `computer-use` 使用時は、マウスを画面の隅へ動かすと pyautogui の failsafe が即アボートします。
 
 ## ログとToken集計
 
@@ -749,7 +880,9 @@ python -m pytest -q
 | `tests/test_schema.py` | 内蔵JSON Schemaバリデータ |
 | `tests/test_agents.py` | Agent Profile（Skill/Tool/委譲の制限、profile解決） |
 | `tests/test_commands.py` | スラッシュコマンド |
-| `tests/test_workspace_harness.py` | `workspace_harness` Skillのタスクフォルダ操作 |
+| `tests/test_directories.py` | 会話中のパス追加、確認・拒否・読取専用、即時反映、会話分離、A2A委譲元の更新 |
+| `tests/test_gui.py` | GUIワーカー、Hindsight、確認・停止・終了と実際のTkウィンドウ操作（LinuxでDISPLAYがない場合はウィンドウテストのみskip） |
+| `tests/test_workspace_harness.py` | `workspace-harness` Skillのタスクフォルダ操作 |
 | `tests/test_mcp.py` | mcp.json、MCPクライアント（stdio実プロセス / Streamable HTTPのJSON・SSE）、Tool/Resource/Prompt、Profile選択、`/mcp`、`serve-mcp`（実プロセスでのクライアント↔サーバ往復を含む） |
 
 ## 拡張方法
@@ -762,12 +895,61 @@ python -m pytest -q
 
 **Memoryの保存先を変える**: `little_agent/memory/store.py` の `MemoryStore` プロトコル（`sections` / `tools` / `learn` / `describe`）を満たすクラスを作り、`build_agent(..., memory=...)` に渡します。Runtime側の変更は要りません。
 
+### 実行フック
+
+次の図は、エージェントがツール呼び出しを1件処理するときの流れです。フックで拒否した場合や、ユーザーが確認をキャンセルした場合も、結果は `after_tool` に渡ります。
+
+```mermaid
+flowchart TD
+    call["ツール呼び出し1件"] --> before["before_tool"]
+    before --> decision{"フックの戻り値"}
+    decision -->|理由の文字列| blocked["スキップし、拒否理由を結果にする"]
+    decision -->|None| lookup["ツールを検索し、必要ならユーザーに確認"]
+    lookup -->|実行できる| execute["ツールを実行し、成功・エラーの結果を作る"]
+    lookup -->|未登録・確認で拒否| skipped["未登録・キャンセルを結果にする"]
+    blocked --> after["after_tool"]
+    skipped --> after
+    execute --> after
+    after --> append["結果を会話メッセージに追加し、次の呼び出しへ"]
+    classDef hook fill:#dbeafe,stroke:#2563eb,color:#1e3a8a
+    class before,after hook
+```
+
+たとえば、ツールを1件使ってから回答する場合の順序は `run_start → before_tool → after_tool → run_end` です。ツールなしで回答すると `run_start → run_end` になります。
+
+Skill選択より前に `run_start` が呼ばれます。実行中の `read_skill` にも `before_tool` と `after_tool` が適用されます。
+
+#### 登録例
+
+ファイル削除を実行前に止めるには、次の関数を `my_hooks.py` に保存します。
+
+```python
+def on_event(event, payload):
+    if event == "before_tool" and payload["tool"] == "delete_file":
+        return "このエージェントではファイル削除を許可していません。"
+```
+
+`.env` に `LITTLE_AGENT_HOOK=my_hooks:on_event` を設定し、`my_hooks.py` があるディレクトリで `python -m little_agent chat` を起動します。GUI やサーバーでも、同じ Python 環境からインポートできる関数を指定できます。組み込み利用では `Agent(..., hook=on_event)` または `build_agent(..., hook=on_event)` で直接渡せます。
+
+| イベント | タイミング | payload の内容 |
+| --- | --- | --- |
+| `run_start` | 停止状態のリセット後、MCPの更新確認やプロンプトの組み立て前 | `instruction`（元の依頼文） |
+| `before_tool` | ツールの検索・確認・実行前 | `tool`、`tool_call_id`、`arguments` |
+| `after_tool` | 呼び出しの結果が確定した後、メッセージに追加する前 | 上記の3項目と `output`（モデルに渡す結果テキスト） |
+| `run_end` | 結果の検証と対象のMemoryの実行後処理を経て、`RunResult` を返す直前 | `text`、`completed`（ツール呼び出しのないモデル応答に到達したか） |
+
+フックは同期的に動作し、ツール引数はコピーで渡されます。フックが返した値を使うのは `before_tool` だけです。
+
+- 緊急停止で処理に入る前にスキップされた呼び出しでは、ツール前後のフックもスキップされます。
+- 停止、ステップ上限、LLMリクエストの失敗をテキストの結果として返す場合は、`run_end` に `completed=False` が渡ります。
+- 構造化出力の検証や、`run_end` より前のフックで例外が発生すると、`run_end` に到達する前に実行が中断され、例外が呼び出し元へ伝わります。
+
 ## 現在の制限
 
 - A2Aはブロッキング＋ポーリングのみ（`message/stream` のSSEとpush通知は意図的に未対応）
 - タスクストアはインメモリ（プロセス再起動で消えます）
 - PowerShell安全ガードは簡易的です
-- Skill選択はキーワードスコアリング（embedding検索やLLM routingは未実装）
+- Skillはメタデータからモデルが選択して `read_skill` で活性化します。実験的な `allowed-tools` の自動許可は行いません。
 - Web検索Toolはありません（`fetch_url` によるURL取得のみ）
 - Structured Output に失敗したときの自動リトライは行いません（そのまま失敗として返します）
 
