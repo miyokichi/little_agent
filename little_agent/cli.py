@@ -24,7 +24,7 @@ from typing import Any
 from little_agent import agents
 from little_agent.a2a import serve as a2a_serve
 from little_agent.commands import CommandContext, CommandRegistry
-from little_agent.config import AgentConfig, describe_skill_library
+from little_agent.config import AgentConfig
 from little_agent.control import StopController
 from little_agent.factory import build_agent
 from little_agent.mcp import server as mcp_server
@@ -36,11 +36,11 @@ def _make_confirm(stop_hotkey: str):
     def _confirm(tool_name: str, arguments: dict[str, Any]) -> bool:
         print(f"\nTool confirmation required: {tool_name}")
         print(json.dumps(arguments, ensure_ascii=False, indent=2))
-        print(
+        print("この会話にディレクトリへのアクセスを追加します。追加は毎回確認します。" if tool_name == "add_directory" else (
             "Approving runs this tool AND auto-approves the rest of this session. "
             f"Emergency stop: {stop_hotkey} (or move the mouse to a screen corner)."
-        )
-        answer = input("Approve for this session? [y/N] ").strip().lower()
+        ))
+        answer = input("Approve? [y/N] ").strip().lower()
         return answer in {"y", "yes"}
 
     return _confirm
@@ -90,7 +90,14 @@ def build_memory_store(config: AgentConfig, enabled: bool) -> MemoryStore:
     write" — the files are never opened and the memory tools do not exist.
     """
 
-    return FileMemoryStore.from_config(config) if enabled else NullMemoryStore()
+    if not enabled:
+        return NullMemoryStore()
+    if config.memory_backend == "hindsight":
+        from little_agent.memory.hindsight import HindsightMemoryStore
+        return HindsightMemoryStore.from_config(config)
+    if config.memory_backend != "file":
+        raise ValueError("LITTLE_AGENT_MEMORY_BACKEND must be file or hindsight")
+    return FileMemoryStore.from_config(config)
 
 
 def chat(args: argparse.Namespace) -> None:
@@ -101,30 +108,16 @@ def chat(args: argparse.Namespace) -> None:
     config.workspace.mkdir(parents=True, exist_ok=True)
     stop = StopController(config.stop_hotkey)
     confirm = _make_confirm(config.stop_hotkey)
-    memory = build_memory_store(config, enabled=not args.no_memory)
-
     profile = _select_profile_at_launch(config, args.agent)
-    agent = build_agent(config, profile, confirm, stop, memory=memory)
-    session = ChatSession(agent)
-    registry = CommandRegistry(config.commands_dir, config.global_commands_dir)
-    ctx = CommandContext(session=session, registry=registry, active_agent=profile.name)
-
-    def activate(name: str) -> str:
-        switched = agents.resolve_active(config, name)
-        # The same store: switching agent changes capability, not what is
-        # remembered, and the transcript carries on.
-        session.switch_agent(build_agent(config, switched, confirm, stop, memory=memory))
-        ctx.active_agent = switched.name
-        if switched.builtin:
-            return f"Switched to '{switched.name}' (all library skills & tools)."
-        return f"Switched to agent '{switched.name}' ({len(switched.enabled_skills())} skill(s))."
-
-    ctx.activate = activate
+    memory = build_memory_store(profile.workspace_config(config), enabled=not args.no_memory)
+    ctx = build_chat_context(config, profile, confirm, stop, memory)
+    session = ctx.session
+    agent = ctx.agent
 
     mode = "OpenAI" if config.openai_api_key else "local fallback"
     print(f"Little Agent ({mode})")
-    print(f"Workspace: {config.workspace}")
-    print(f"Skills: {describe_skill_library(config)}")
+    print(f"Workspace: {agent.config.workspace}")
+    print("Skill directories: " + (", ".join(map(str, agent.skills.roots)) or "none"))
     print(f"Active agent: {ctx.active_agent}")
     print(f"Memory: {memory.describe()}")
     if agent.mcp is not None:
@@ -148,6 +141,34 @@ def chat(args: argparse.Namespace) -> None:
     _shutdown()
 
 
+def build_chat_context(
+    config: AgentConfig, profile: agents.AgentProfile, confirm,
+    stop: StopController, memory: MemoryStore,
+) -> CommandContext:
+    """One chat harness shared by the terminal and the Tkinter UI."""
+    agent = build_agent(config, profile, confirm, stop, memory=memory)
+    session = ChatSession(agent)
+    registry = CommandRegistry(config.commands_dir, config.global_commands_dir)
+    ctx = CommandContext(session=session, registry=registry, active_agent=profile.name)
+
+    def activate(name: str) -> str:
+        switched = agents.resolve_active(config, name)
+        # The same store: switching agent changes capability, not what is
+        # remembered, and the transcript carries on.
+        session.switch_agent(build_agent(config, switched, confirm, stop, memory=memory))
+        ctx.active_agent = switched.name
+        if switched.builtin:
+            return f"Switched to '{switched.name}' (all library skills & tools)."
+        return f"Switched to agent '{switched.name}' ({len(switched.enabled_skills())} skill(s))."
+
+    ctx.activate = activate
+    return ctx
+
+
+def _print_progress(text: str) -> None:
+    print(f"[進捗] {text}", flush=True)
+
+
 def _repl(ctx: CommandContext) -> None:
     while True:
         try:
@@ -160,13 +181,13 @@ def _repl(ctx: CommandContext) -> None:
 
         result = ctx.registry.dispatch(ctx, user_text)
         if result is None:
-            print(ctx.session.send(user_text))
+            print(ctx.session.send(user_text, on_progress=_print_progress))
             print()
             continue
         if result.output is not None:
             print(result.output)
         if result.agent_prompt is not None:
-            print(ctx.session.send(result.agent_prompt))
+            print(ctx.session.send(result.agent_prompt, on_progress=_print_progress))
         if result.should_exit:
             return
         print()
@@ -208,6 +229,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_chat_arguments(
         subcommands.add_parser("chat", help="Interactive chat (the default with no subcommand).")
     )
+    _add_chat_arguments(
+        subcommands.add_parser("gui", help="Python/TkinterのChat UIを起動する。")
+    )
     a2a_serve.add_arguments(
         subcommands.add_parser("serve-a2a", help="Serve this agent over the A2A protocol.")
     )
@@ -226,6 +250,11 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.command == "serve-mcp":
         mcp_server.run(args)
+        return
+    if args.command == "gui":
+        from little_agent.gui import launch
+
+        launch(args)
         return
     chat(args)
 

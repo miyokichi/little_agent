@@ -71,7 +71,7 @@ def _config(workspace: Path, **overrides) -> AgentConfig:
 def _agent(workspace: Path, llm: RecordingClient, memory=None, **overrides) -> Agent:
     return Agent(
         _config(workspace, **overrides),
-        SkillLoader(LIBRARY),
+        SkillLoader([]),
         llm=llm,
         memory=memory,
     )

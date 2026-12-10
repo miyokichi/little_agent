@@ -256,6 +256,8 @@ class ScriptedLLM:
 
     def complete(self, model: str, messages: list[Message], tools: ToolRegistry) -> dict:
         self.calls.append([*messages])
+        if not tools.names():
+            return {"content": '{"skills": []}'}
         tool_messages = [message for message in messages if message.role == "tool"]
         if tool_messages:
             return {"content": f"final: {tool_messages[-1].content}", "tool_calls": []}
@@ -323,7 +325,7 @@ class AgentIntegrationTests(unittest.TestCase):
         agent.llm = llm
         result = agent.run("say something")
         self.assertIn("echo: via agent", result.text)
-        system = llm.calls[0][0].content
+        system = llm.calls[1][0].content
         self.assertIn("MCP server 'fake' instructions", system)
         self.assertIn("prefer the echo tool", system)
 

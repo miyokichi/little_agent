@@ -14,10 +14,12 @@ from little_agent.agent import Agent
 from little_agent.agents import AgentProfile
 from little_agent.config import AgentConfig
 from little_agent.control import StopController
+from little_agent.hooks import Hook
 from little_agent.memory.store import MemoryStore, NullMemoryStore
 from little_agent.skills.loader import SkillLoader
 
 if TYPE_CHECKING:
+    from little_agent.a2a.grant import WorkGrant
     from little_agent.mcp.manager import McpView
 
 
@@ -29,12 +31,17 @@ def build_agent(
     depth: int = 0,
     memory: MemoryStore | None = None,
     mcp: "McpView | None" = None,
+    hook: Hook | None = None,
+    *,
+    grant: WorkGrant | None = None,
 ) -> Agent:
     """Construct an Agent for a profile (use agents.default_profile for the library).
 
     Profile overrides (model / max_tool_steps / require_confirmation) are layered
     onto the base config; ``core_tools`` filters the built-in core tools; and the
     skill loader is pointed at the skills the profile declares.
+    A served task may supply an already-authorized ``grant`` that takes
+    precedence over the profile workspace for that task only.
 
     ``memory`` is the persistence the agent gets. It defaults to
     :class:`~little_agent.memory.store.NullMemoryStore`, so an agent remembers
@@ -48,8 +55,9 @@ def build_agent(
     agents over A2A; at the limit they are omitted.
     """
 
+    profile_config = profile.workspace_config(config)
     effective = replace(
-        config,
+        grant.apply(profile_config) if grant is not None else profile_config,
         model=profile.model or config.model,
         max_tool_steps=(
             profile.max_tool_steps if profile.max_tool_steps is not None else config.max_tool_steps
@@ -60,13 +68,16 @@ def build_agent(
             else config.require_confirmation
         ),
     )
+    effective.workspace.mkdir(parents=True, exist_ok=True)
     skills = SkillLoader(
         [root.resolve() for root in profile.skill_roots()], names=profile.skill_names()
     )
     if mcp is None and config.mcp_config_paths:
         from little_agent.mcp.manager import shared_manager
 
-        mcp = shared_manager(config).view(profile.mcp_selection())
+        mcp = shared_manager(profile_config, scope_workspace=profile.workspace is not None).view(
+            profile.mcp_selection()
+        )
     agent = Agent(
         config=effective,
         skills=skills,
@@ -75,19 +86,22 @@ def build_agent(
         core_tools=profile.core_tools_set(),
         memory=memory or NullMemoryStore(),
         mcp=mcp,
+        hook=hook,
     )
 
     if depth < config.max_delegation_depth:
         # Imported lazily: the delegation tools pull in the A2A client stack,
         # which in turn may spawn servers that import this module.
         from little_agent.tools.delegation import DelegateTasksTool, DelegateTaskTool
+        from little_agent.a2a.peers import shared_pool
 
         # ``stop`` is passed so a long delegation is abandoned (and the peer's
         # task cancelled) when the emergency-stop hotkey fires. The delegation
         # tools see ``effective`` so a granted workspace is what they can hand on.
+        pool = shared_pool(config)
         for tool in (
-            DelegateTaskTool(config=effective, depth=depth, stop=stop),
-            DelegateTasksTool(config=effective, depth=depth, stop=stop),
+            DelegateTaskTool(config=effective, depth=depth, stop=stop, pool=pool),
+            DelegateTasksTool(config=effective, depth=depth, stop=stop, pool=pool),
         ):
             if profile.tool_allowed(tool.name):
                 agent.tools.register(tool)

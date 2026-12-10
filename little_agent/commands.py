@@ -265,18 +265,30 @@ def _cmd_skills(ctx: CommandContext, args: str) -> DispatchResult:
     skills = ctx.agent.skills.load_all()
     query = args.strip().lower()
     if query:
-        match = next((s for s in skills if s.name.lower() == query), None)
+        match = next((s for s in skills if s.name.lower().replace("_", "-") == query.replace("_", "-")), None)
         if match is None:
             return DispatchResult(output=f"No skill named '{args.strip()}'. Try /skills for the list.")
         return DispatchResult(output=match.as_prompt())
     if not skills:
-        return DispatchResult(output="No skills loaded.")
+        return DispatchResult(output="No skills loaded.\n" + "\n".join(ctx.agent.skills.diagnostics))
     lines = [f"Loaded skills ({len(skills)}):"]
     for skill in skills:
         lines.append(f"  {skill.name:<22} {_first_line(skill.description)}")
     lines.append("")
     lines.append("Use /skills <name> to see a skill's full instructions.")
+    lines.extend(ctx.agent.skills.diagnostics)
     return DispatchResult(output="\n".join(lines))
+
+
+def _cmd_skill(ctx: CommandContext, args: str) -> DispatchResult:
+    words = args.split(maxsplit=1)
+    if not words:
+        return DispatchResult(output="Usage: /skill <name> [task]")
+    try:
+        skill = ctx.agent.skills.get(words[0])
+    except ValueError as exc:
+        return DispatchResult(output=str(exc))
+    return DispatchResult(agent_prompt=f"${skill.name}\n" + (words[1] if len(words) > 1 else "Use this skill for the current task."))
 
 
 def _cmd_tools(ctx: CommandContext, args: str) -> DispatchResult:
@@ -312,12 +324,14 @@ def _cmd_config(ctx: CommandContext, args: str) -> DispatchResult:
         "Configuration:",
         f"  model              : {config.model}",
         f"  workspace          : {config.workspace}",
+        f"  skill_dirs         : {_paths_text(ctx.agent.skills.roots)}",
         f"  readable_paths     : {_paths_text(config.readable_paths)}",
         f"  writable_paths     : {_paths_text(config.writable_paths)}",
         f"  require_confirmation: {config.require_confirmation}",
         f"  max_tool_steps     : {config.max_tool_steps}",
         f"  enable_logging     : {config.enable_logging}",
         f"  base_url           : {config.openai_base_url}",
+        f"  api_mode           : {config.api_mode}",
         f"  api_key            : {'set' if config.openai_api_key else 'not set (local fallback)'}",
         f"  commands (project) : {config.commands_dir}",
         f"  commands (global)  : {config.global_commands_dir}",
@@ -334,6 +348,31 @@ def _cmd_reload(ctx: CommandContext, args: str) -> DispatchResult:
 
 def _paths_text(paths: tuple[Path, ...]) -> str:
     return ", ".join(str(path) for path in paths) if paths else "(none)"
+
+
+def _cmd_add_directory(ctx: CommandContext, args: str) -> DispatchResult:
+    # Do not use POSIX shlex: it consumes Windows backslashes. The rest of
+    # the line is one path, optionally wrapped in matching quotes.
+    path = args.strip()
+    access = "write"
+    for flag, mode in (("--read-only", "read"), ("--read-write", "write"), ("--", "write")):
+        if path == flag or path.startswith(flag + " "):
+            path = path[len(flag):].strip()
+            access = mode
+            break
+    else:
+        if path.startswith("--"):
+            return DispatchResult(output="使い方: /add_directory [--read-only|--read-write] <ディレクトリ>")
+    if len(path) >= 2 and path[0] == path[-1] and path[0] in {'"', "'"}:
+        path = path[1:-1]
+    if not path:
+        return DispatchResult(output="使い方: /add_directory [--read-only|--read-write] <ディレクトリ>")
+    try:
+        directory = ctx.session.add_directory(path, access)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return DispatchResult(output=f"ディレクトリを追加できません: {exc}")
+    mode = "読み取り専用" if access == "read" else "読み書き可能"
+    return DispatchResult(output=f"この会話に追加しました: {directory} ({mode})")
 
 
 def _cmd_clear(ctx: CommandContext, args: str) -> DispatchResult:
@@ -535,9 +574,11 @@ def _builtin_commands() -> list[BuiltinCommand]:
         BuiltinCommand("help", "List available commands.", _cmd_help, aliases=("?",)),
         BuiltinCommand("exit", "Quit the session.", _cmd_exit, aliases=("quit",)),
         BuiltinCommand("skills", "List loaded skills (/skills <name> for detail).", _cmd_skills),
+        BuiltinCommand("skill", "Activate a skill (/skill <name> [task]).", _cmd_skill),
         BuiltinCommand("tools", "List registered tools.", _cmd_tools),
         BuiltinCommand("usage", "Show this session's token usage.", _cmd_usage),
         BuiltinCommand("config", "Show the current configuration.", _cmd_config),
+        BuiltinCommand("add_directory", "作業ディレクトリを追加 ([--read-only] <path>)。", _cmd_add_directory),
         BuiltinCommand("reload", "Reload custom commands from disk.", _cmd_reload),
         BuiltinCommand("clear", "Clear the conversation (persistent memory is kept).", _cmd_clear),
         BuiltinCommand("memory", "Show what persistent memory holds.", _cmd_memory),

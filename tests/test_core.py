@@ -2,7 +2,7 @@ from contextlib import suppress
 import json
 import os
 import tempfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import unittest
 from pathlib import Path
 
@@ -51,12 +51,12 @@ class SkillAndToolTests(unittest.TestCase):
         self.assertGreaterEqual(
             {skill.name for skill in skills},
             {
-                "file_manager",
-                "python_coder",
-                "windows_operator",
-                "skill_creator",
-                "excel_file",
-                "ppt_file",
+                "file-manager",
+                "python-coder",
+                "windows-operator",
+                "skill-creator",
+                "excel-file",
+                "ppt-file",
             },
         )
 
@@ -73,10 +73,13 @@ class SkillAndToolTests(unittest.TestCase):
             own.mkdir(parents=True)
             (own / "SKILL.md").write_text("# datetime\n\n## Description\nlocal override\n", encoding="utf-8")
 
-            skills = SkillLoader([own.parent, LIBRARY], names={"datetime"}).load_all()
+            loader = SkillLoader([own.parent, LIBRARY], names={"datetime"})
+            skills = loader.load_all()
+            tools = loader.load_tools()
 
         self.assertEqual([skill.name for skill in skills], ["datetime"])
         self.assertIn("local override", skills[0].description)
+        self.assertEqual(tools, [])
 
     def test_skill_loader_reads_script_tools(self) -> None:
         names = {tool.name for tool in SkillLoader(LIBRARY).load_tools()}
@@ -418,6 +421,84 @@ class LLMClientTests(unittest.TestCase):
 
 
 class AgentLoopTests(unittest.TestCase):
+    def test_llm_selects_profile_skills_using_current_request_and_conversation(self) -> None:
+        llm = Mock()
+        llm.complete.side_effect = [
+            {"content": '{"skills": ["excel-file"]}',
+             "usage": {"prompt_tokens": 15, "completion_tokens": 5}},
+            {"content": "done"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = Agent(_config(Path(tmp), enable_logging=True),
+                          SkillLoader(LIBRARY, names={"datetime", "excel-file"}), llm=llm)
+            result = agent.run("では、そちらを確認して", context={"path": "budget.xlsx"},
+                               history=[Message("user", "予算表の中身を見たい")])
+            self.assertEqual(agent.logger.usage_totals.total_tokens,
+                             20 + agent.logger.usage_totals.estimated_tokens)
+
+        self.assertEqual(result.text, "done")
+        selection, execution = llm.complete.call_args_list
+        model, messages, tools = selection.args
+        self.assertEqual(model, agent.config.model)
+        self.assertEqual(tools.names(), [])
+        payload = json.loads(messages[1].content)
+        self.assertEqual({item["id"] for item in payload["catalog"]}, {"datetime", "excel-file"})
+        self.assertEqual(payload["conversation"], [{"role": "user", "content": "予算表の中身を見たい"}])
+        self.assertIn("では、そちらを確認して", payload["request"])
+        self.assertIn("budget.xlsx", payload["request"])
+        self.assertNotIn("古い `.xls` 形式は非対応。", messages[1].content)
+        system = execution.args[1][0].content
+        self.assertIn("# Skill: excel-file", system)
+        self.assertIn("古い `.xls` 形式は非対応。", system)
+        self.assertNotIn("# Skill: datetime", system)
+        self.assertIn("get_datetime", execution.args[2].names())
+
+    def test_a_valid_empty_skill_selection_is_used(self) -> None:
+        llm = RecordingLLM({"content": '{"skills": []}'}, {"content": "done"})
+        agent = Agent(_config(), SkillLoader(LIBRARY), llm=llm)
+
+        self.assertEqual(agent.run("今日の日付を教えて").text, "done")
+        self.assertNotIn("## Active skills", llm.calls[1][0].content)
+
+    def test_skill_selection_falls_back_when_api_fails_or_returns_invalid_selection(self) -> None:
+        for reply in (RuntimeError("offline"), {"content": '{"skills": ["excel-file"]}'},
+                      {"content": "not JSON"}, {"content": ["invalid content"]}):
+            with self.subTest(reply=reply):
+                llm = Mock()
+                llm.complete.side_effect = [reply, {"content": "done"}]
+                agent = Agent(_config(), SkillLoader(LIBRARY, names={"datetime"}), llm=llm)
+
+                self.assertEqual(agent.run("今日の日付を教えて").text, "done")
+                self.assertIn("# Skill: datetime", llm.complete.call_args.args[1][0].content)
+                self.assertEqual(llm.complete.call_count, 2)
+
+    def test_stop_during_skill_selection_prevents_execution(self) -> None:
+        llm = Mock()
+        agent = Agent(_config(), SkillLoader(LIBRARY), llm=llm)
+
+        def select(model, messages, tools):
+            agent.stop.request_stop()
+            return {"content": '{"skills": ["datetime"]}'}
+
+        llm.complete.side_effect = select
+        self.assertIn("Stopped by user", agent.run("date").text)
+        llm.complete.assert_called_once()
+
+    def test_keyword_fallback_keeps_matching_japanese_requests(self) -> None:
+        cases = [
+            ("今何時？", "# Skill: datetime", "を呼ぶ。"),
+            ("今日の日付を教えて", "# Skill: datetime", "を呼ぶ。"),
+            ("Excelファイルを読んで", "# Skill: excel-file", "古い `.xls` 形式は非対応。"),
+            ("スクリーンショットを撮って", "# Skill: screen-capture", "pip install mss Pillow"),
+        ]
+        for query, skill, instruction in cases:
+            with self.subTest(query=query):
+                llm = RecordingLLM({"content": "invalid selection"}, {"content": "ok"})
+                agent = Agent(_config(), SkillLoader(LIBRARY), llm=llm)
+                agent.run(query)
+                self.assertIn(skill, llm.calls[-1][0].content)
+                self.assertIn(instruction, llm.calls[-1][0].content)
+
     def test_local_fallback_agent_can_use_datetime(self) -> None:
         agent = Agent(_config((Path.cwd() / ".test-workspace")), SkillLoader(LIBRARY))
 
@@ -434,7 +515,9 @@ class AgentLoopTests(unittest.TestCase):
 
             def complete(self, model: str, messages: list[Message], tools: ToolRegistry) -> dict[str, object]:
                 self.calls.append([*messages])
-                if len(self.calls) == 1:
+                if not tools.names():
+                    return {"content": '{"skills": []}'}
+                if len(self.calls) == 2:
                     return {
                         "content": "",
                         "tool_calls": [{"id": "call_1", "name": "get_datetime", "arguments": {}}],
@@ -448,8 +531,8 @@ class AgentLoopTests(unittest.TestCase):
         result = agent.run("date")
 
         self.assertIn("Final answer based on [get_datetime]", result.text)
-        self.assertEqual(len(llm.calls), 2)
-        self.assertTrue(any(message.role == "tool" for message in llm.calls[1]))
+        self.assertEqual(len(llm.calls), 3)
+        self.assertTrue(any(message.role == "tool" for message in llm.calls[2]))
 
     def test_multi_step_tool_loop_runs_until_the_step_budget(self) -> None:
         class NeverFinishes:
@@ -457,6 +540,8 @@ class AgentLoopTests(unittest.TestCase):
                 self.steps = 0
 
             def complete(self, model: str, messages: list[Message], tools: ToolRegistry) -> dict[str, object]:
+                if not tools.names():
+                    return {"content": '{"skills": []}'}
                 self.steps += 1
                 return {
                     "content": "",
@@ -487,7 +572,7 @@ class AgentLoopTests(unittest.TestCase):
             {"tool_calls": [{"id": "call_1", "name": "fake_capture", "arguments": {}}]},
             {"content": "I can see the image."},
         )
-        agent = Agent(_config(require_confirmation=False), SkillLoader(LIBRARY), tools=registry, llm=llm)  # type: ignore[arg-type]
+        agent = Agent(_config(require_confirmation=False), SkillLoader([]), tools=registry, llm=llm)  # type: ignore[arg-type]
 
         result = agent.run("capture the screen")
 
@@ -508,7 +593,7 @@ class AgentLoopTests(unittest.TestCase):
             {"tool_calls": [{"id": "call_1", "name": "no_such_tool", "arguments": {}}]},
             {"content": "understood"},
         )
-        agent = Agent(_config(), SkillLoader(LIBRARY), tools=ToolRegistry(), llm=llm)  # type: ignore[arg-type]
+        agent = Agent(_config(), SkillLoader([]), tools=ToolRegistry(), llm=llm)  # type: ignore[arg-type]
 
         agent.run("do something")
 
@@ -536,7 +621,7 @@ class AgentLoopTests(unittest.TestCase):
         )
         agent = Agent(
             _config(require_confirmation=True),
-            SkillLoader(LIBRARY),
+            SkillLoader([]),
             tools=registry,
             llm=llm,  # type: ignore[arg-type]
             confirm=lambda _name, _args: False,
@@ -588,7 +673,7 @@ class StatelessnessTests(unittest.TestCase):
 
     def test_second_run_sees_no_trace_of_the_first(self) -> None:
         llm = RecordingLLM({"content": "first"}, {"content": "second"})
-        agent = Agent(_config(), SkillLoader(LIBRARY), llm=llm)  # type: ignore[arg-type]
+        agent = Agent(_config(), SkillLoader([]), llm=llm)  # type: ignore[arg-type]
 
         agent.run("remember the passphrase swordfish")
         agent.run("what was the passphrase?")
@@ -600,7 +685,7 @@ class StatelessnessTests(unittest.TestCase):
 
     def test_context_is_used_for_this_run_only(self) -> None:
         llm = RecordingLLM({"content": "ok"}, {"content": "ok"})
-        agent = Agent(_config(), SkillLoader(LIBRARY), llm=llm)  # type: ignore[arg-type]
+        agent = Agent(_config(), SkillLoader([]), llm=llm)  # type: ignore[arg-type]
 
         agent.run("interpret this", context={"observation": {"temperature": 21}})
         agent.run("and now?")
@@ -612,7 +697,7 @@ class StatelessnessTests(unittest.TestCase):
 
     def test_system_prompt_carries_no_memory_sections(self) -> None:
         llm = RecordingLLM({"content": "ok"})
-        agent = Agent(_config(), SkillLoader(LIBRARY), llm=llm)  # type: ignore[arg-type]
+        agent = Agent(_config(), SkillLoader([]), llm=llm)  # type: ignore[arg-type]
 
         agent.run("hello")
 
@@ -647,7 +732,7 @@ class StatelessnessTests(unittest.TestCase):
 
         agent = Agent(
             _config(require_confirmation=True),
-            SkillLoader(LIBRARY),
+            SkillLoader([]),
             tools=registry,
             llm=AlwaysCalls(),  # type: ignore[arg-type]
             confirm=confirm,
@@ -672,7 +757,7 @@ class StructuredOutputTests(unittest.TestCase):
 
     def _agent(self, reply: str) -> tuple[Agent, RecordingLLM]:
         llm = RecordingLLM({"content": reply})
-        return Agent(_config(), SkillLoader(LIBRARY), llm=llm), llm  # type: ignore[arg-type]
+        return Agent(_config(), SkillLoader([]), llm=llm), llm  # type: ignore[arg-type]
 
     def test_valid_json_is_returned_as_data(self) -> None:
         agent, llm = self._agent('{"state_deltas": ["a"], "confidence": 0.91}')

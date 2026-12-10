@@ -41,14 +41,17 @@ def resolve_skill_library(raw: str | None, workspace: Path) -> Path:
     1. ``LITTLE_AGENT_SKILL_LIBRARY_DIR`` when set — an explicit choice always
        wins, and is honoured even if it does not exist yet (so a typo surfaces
        as an empty library rather than being silently ignored).
-    2. ``<workspace>/skills`` when that directory exists — a project may carry
-       its own library.
-    3. The built-in library shipped with the package.
+    2. ``<workspace>/.agents/skills`` for cross-client interoperability.
+    3. ``<workspace>/skills`` for existing project libraries.
+    4. The built-in library shipped with the package.
     """
 
     if raw and raw.strip():
         path = Path(raw.strip()).expanduser()
         return (path if path.is_absolute() else workspace / path).resolve()
+    interoperable = (workspace / ".agents" / "skills").resolve()
+    if interoperable.is_dir():
+        return interoperable
     workspace_library = (workspace / "skills").resolve()
     if workspace_library.is_dir():
         return workspace_library
@@ -64,7 +67,7 @@ def describe_skill_library(config: "AgentConfig") -> str:
 
     if config.skill_library_dir == builtin_skills_dir():
         origin = "built-in"
-    elif config.skill_library_dir == (config.workspace / "skills").resolve():
+    elif config.skill_library_dir in {(config.workspace / "skills").resolve(), (config.workspace / ".agents" / "skills").resolve()}:
         origin = "workspace"
     else:
         origin = "configured"
@@ -99,6 +102,12 @@ class AgentConfig:
         default_factory=lambda: Path.home() / ".little_agent" / "profile.md"
     )
     enable_auto_learning: bool = True
+    memory_backend: str = "file"
+    hindsight_url: str = "http://127.0.0.1:8888"
+    hindsight_bank_id: str = "little-agent"
+    hindsight_api_key: str | None = field(default=None, repr=False)
+    hindsight_timeout_seconds: int = 30
+    hindsight_max_tokens: int = 1500
     # How deep delegate_task may nest sub-agents (0 disables delegation entirely).
     max_delegation_depth: int = 2
     # How many subtasks delegate_tasks runs concurrently.
@@ -106,11 +115,25 @@ class AgentConfig:
     # mcp.json files defining MCP servers, merged in order (later names win).
     # Empty means no MCP servers at all.
     mcp_config_paths: tuple[Path, ...] = ()
+    api_mode: str = "chat_completions"
+    hook: str | None = None
+    hook_settings: Path | None = None
+    hook_project_dir: Path | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.api_mode not in {"chat_completions", "responses"}:
+            raise ValueError("LITTLE_AGENT_API_MODE must be chat_completions or responses.")
+        if self.hook_settings is not None:
+            # Keep the operator's project root when a served task changes cwd.
+            project_dir = (self.hook_project_dir or self.workspace).resolve()
+            object.__setattr__(self, "hook_project_dir", project_dir)
+            object.__setattr__(self, "hook_settings", (project_dir / self.hook_settings.expanduser()).absolute())
 
     @classmethod
     def from_env(cls) -> "AgentConfig":
         load_dotenv()
         workspace = Path(os.getenv("LITTLE_AGENT_WORKSPACE", ".")).resolve()
+        hook_settings = os.getenv("LITTLE_AGENT_HOOK_SETTINGS", "").strip()
         configured_log_dir = Path(os.getenv("LITTLE_AGENT_LOG_DIR", "logs"))
         log_dir = configured_log_dir if configured_log_dir.is_absolute() else workspace / configured_log_dir
         log_dir = log_dir.resolve()
@@ -156,6 +179,7 @@ class AgentConfig:
             require_confirmation=_as_bool(os.getenv("LITTLE_AGENT_REQUIRE_CONFIRMATION"), True),
             openai_api_key=os.getenv("OPENAI_API_KEY") or None,
             openai_base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+            api_mode=os.getenv("LITTLE_AGENT_API_MODE", "chat_completions").strip().lower(),
             max_tool_steps=int(os.getenv("LITTLE_AGENT_MAX_TOOL_STEPS", "5")),
             enable_logging=_as_bool(os.getenv("LITTLE_AGENT_ENABLE_LOGGING"), True),
             log_dir=log_dir,
@@ -169,9 +193,17 @@ class AgentConfig:
             global_memory_path=global_memory_path,
             global_profile_path=global_profile_path,
             enable_auto_learning=_as_bool(os.getenv("LITTLE_AGENT_AUTO_LEARNING"), True),
+            memory_backend=os.getenv("LITTLE_AGENT_MEMORY_BACKEND", "file").strip().lower(),
+            hindsight_url=os.getenv("LITTLE_AGENT_HINDSIGHT_URL", "http://127.0.0.1:8888"),
+            hindsight_bank_id=os.getenv("LITTLE_AGENT_HINDSIGHT_BANK_ID", "little-agent"),
+            hindsight_api_key=os.getenv("LITTLE_AGENT_HINDSIGHT_API_KEY") or None,
+            hindsight_timeout_seconds=int(os.getenv("LITTLE_AGENT_HINDSIGHT_TIMEOUT_SECONDS", "30")),
+            hindsight_max_tokens=int(os.getenv("LITTLE_AGENT_HINDSIGHT_MAX_TOKENS", "1500")),
             max_delegation_depth=int(os.getenv("LITTLE_AGENT_MAX_DELEGATION_DEPTH", "2")),
             max_parallel_delegations=max(
                 1, int(os.getenv("LITTLE_AGENT_MAX_PARALLEL_DELEGATIONS", "4"))
             ),
             mcp_config_paths=tuple(dict.fromkeys((global_mcp, project_mcp))),
+            hook=os.getenv("LITTLE_AGENT_HOOK", "").strip() or None,
+            hook_settings=Path(hook_settings) if hook_settings else None,
         )
