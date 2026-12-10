@@ -415,6 +415,25 @@ def _cmd_remember(ctx: CommandContext, args: str) -> DispatchResult:
     )
 
 
+def _cmd_work_review(ctx: CommandContext, args: str) -> DispatchResult:
+    review = ctx.session.work_review
+    if review is None:
+        return DispatchResult(output="[work-review] Turn on LITTLE_AGENT_WORK_REVIEW before starting chat.")
+    option, _, value = args.strip().partition(" ")
+    try:
+        if option == "--show":
+            result = review.show(value.strip())
+        elif option == "--retry":
+            result = review.publish(ctx.agent, value.strip())
+        elif option.startswith("--"):
+            result = "Usage: /work-review [focus] | --show <review-id> | --retry <review-id>"
+        else:
+            result = review.finish(ctx.agent, args)
+    except Exception as exc:  # Keep the session available on model, disk and peer failure.
+        result = f"[work-review] {exc}"
+    return DispatchResult(output=result)
+
+
 def _cmd_agents(ctx: CommandContext, args: str) -> DispatchResult:
     config = ctx.agent.config
     # The built-in "default" agent (the whole library) is always listed first,
@@ -585,6 +604,8 @@ def _builtin_commands() -> list[BuiltinCommand]:
         BuiltinCommand(
             "remember", "Distil durable memory from this session now.", _cmd_remember
         ),
+        BuiltinCommand("work-review", "Review completed work and send grounded findings to LLM_wiki.",
+                       _cmd_work_review),
         BuiltinCommand("agents", "List agent profiles.", _cmd_agents),
         BuiltinCommand("agent", "Show or switch the active agent (/agent <name>).", _cmd_agent),
         BuiltinCommand("mcp", "Show MCP servers, tools, resources, prompts (/mcp help).", _cmd_mcp),

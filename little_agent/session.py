@@ -48,6 +48,11 @@ class ChatSession:
         self._readable: tuple[Path, ...] = ()
         self._writable: tuple[Path, ...] = ()
         self.agent.directory_adder = self.add_directory
+        self.work_review = None
+        if agent.config.enable_work_review:
+            from little_agent.work_review import WorkReview
+
+            self.work_review = WorkReview(agent.config.workspace, agent.hook_session_id)
 
     @property
     def memory(self) -> "MemoryStore":
@@ -108,7 +113,8 @@ class ChatSession:
 
         try:
             result = self.agent.run(text, history=self.history, on_progress=on_progress,
-                                    active_skills=self._active_skills)
+                                    active_skills=self._active_skills,
+                                    capture_work_trace=self.work_review is not None)
         except StructuredOutputError as exc:
             return f"Structured output error: {exc}"
         answer = result.text
@@ -117,6 +123,8 @@ class ChatSession:
         self._active_skills = result.skills
         self.history.append(Message(role="user", content=text))
         self.history.append(Message(role="assistant", content=answer))
+        if self.work_review is not None:
+            self.work_review.record(text, result.work_trace, answer, self.agent.config.workspace)
         return answer
 
     def clear(self) -> int:
@@ -126,6 +134,8 @@ class ChatSession:
         self.history.clear()
         self._learned_upto = 0
         self._active_skills = ()
+        if self.work_review is not None:
+            self.work_review.clear()
         return dropped
 
     def learn(self) -> bool:

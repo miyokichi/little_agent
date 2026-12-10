@@ -78,6 +78,7 @@ class RunResult:
     data: Any | None = None
     skills: tuple[str, ...] = ()
     prompt_blocked: bool = False
+    work_trace: list[dict[str, Any]] = field(default_factory=list)
 
     def __str__(self) -> str:
         return self.text
@@ -96,6 +97,7 @@ class _Execution:
     prompt_id: str = field(default_factory=lambda: str(uuid4()))
     hook_context: list[str] = field(default_factory=list)
     hook_stop_reason: str | None = None
+    work_trace: list[dict[str, Any]] | None = None
 
 
 @dataclass(slots=True)
@@ -159,6 +161,8 @@ class Agent:
         history: Sequence[Message] | None = None,
         on_progress: Callable[[str], None] | None = None,
         active_skills: Sequence[str] | None = None,
+        *,
+        capture_work_trace: bool = False,
     ) -> RunResult:
         """Execute one task and return its result.
 
@@ -177,7 +181,7 @@ class Agent:
         self.stop.reset()
         if self.hook is not None:
             self.hook("run_start", {"instruction": instruction})
-        execution = _Execution(on_progress=on_progress)
+        execution = _Execution(on_progress=on_progress, work_trace=[] if capture_work_trace else None)
         if self.command_hooks is not None and not self.stop.triggered:
             prompt_hook = self._emit_command_hook(execution, "UserPromptSubmit", prompt=instruction)
             reason = prompt_hook.stop_reason or prompt_hook.block_reason
@@ -236,6 +240,8 @@ class Agent:
             self.logger.log_conversation("final_answer", content=final)
         result = RunResult(final) if output_schema is None else self._structured_result(final, output_schema)
         result.skills = tuple(execution.active_skills)
+        if execution.work_trace is not None:
+            result.work_trace = execution.work_trace
         finish = getattr(self.memory, "finish_run", None)
         if finish is not None and execution.completed:
             try:
@@ -302,6 +308,8 @@ class Agent:
                     final = content
                     break
 
+                if execution.work_trace is not None and content:
+                    execution.work_trace.append({"role": "assistant", "text": content})
                 if content and execution.on_progress is not None and not self.stop.triggered:
                     # A response can contain both narration and function calls.
                     # Display the narration before running any of those calls.
@@ -610,6 +618,12 @@ class Agent:
         else:
             result = self._run_tool(execution, name, arguments, ask=before.ask)
 
+        if execution.work_trace is not None:
+            execution.work_trace.append({
+                "role": "tool", "tool": name, "tool_call_id": call["id"],
+                "arguments": deepcopy(arguments), "text": result.output,
+                "succeeded": result.succeeded is True,
+            })
         if result.succeeded is not None and self.command_hooks is not None:
             if result.succeeded:
                 after = self._emit_command_hook(execution, "PostToolUse", **tool_fields, tool_response=result.output)

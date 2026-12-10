@@ -119,6 +119,7 @@ class AgentConfig:
     hook: str | None = None
     hook_settings: Path | None = None
     hook_project_dir: Path | None = field(default=None, repr=False)
+    enable_work_review: bool = False
 
     def __post_init__(self) -> None:
         if self.api_mode not in {"chat_completions", "responses"}:
@@ -206,4 +207,5 @@ class AgentConfig:
             mcp_config_paths=tuple(dict.fromkeys((global_mcp, project_mcp))),
             hook=os.getenv("LITTLE_AGENT_HOOK", "").strip() or None,
             hook_settings=Path(hook_settings) if hook_settings else None,
+            enable_work_review=_as_bool(os.getenv("LITTLE_AGENT_WORK_REVIEW"), False),
         )

@@ -10,6 +10,7 @@ build/
 .test-*/
 logs/
 agents/
+.little_agent/work-review.sqlite3*
 
 *.png
 
