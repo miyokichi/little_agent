@@ -421,6 +421,29 @@ class LLMClientTests(unittest.TestCase):
 
 
 class AgentLoopTests(unittest.TestCase):
+    def test_workspace_instructions_follow_file_changes_between_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            llm = RecordingLLM({"content": "ok"})
+            agent = Agent(_config(workspace), SkillLoader(workspace / "skills"), llm=llm)
+            primary = workspace / "agent.md"
+            fallback = workspace / "AGENTS.md"
+            fallback.write_text("共有ルール", encoding="utf-8")
+            primary.write_text("最初のルール", encoding="utf-8-sig")
+
+            agent.run("hello")
+            self.assertIn("最初のルール", llm.calls[-1][0].content)
+            self.assertNotIn("共有ルール", llm.calls[-1][0].content)
+
+            primary.unlink()
+            agent.run("hello")
+            self.assertIn("共有ルール", llm.calls[-1][0].content)
+            self.assertNotIn("最初のルール", llm.calls[-1][0].content)
+
+            fallback.unlink()
+            agent.run("hello")
+            self.assertNotIn("Workspace instructions", llm.calls[-1][0].content)
+
     def test_llm_selects_profile_skills_using_current_request_and_conversation(self) -> None:
         llm = Mock()
         llm.complete.side_effect = [

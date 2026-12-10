@@ -214,6 +214,11 @@ writable  = workspace + LITTLE_AGENT_WRITABLE_PATHS
 - 到達できる範囲は、そのまま**A2Aで他エージェントに渡せる範囲**になります（[workspace / allowed_paths](#ワークの受け渡し先を指定するworkspace--allowed_paths)）。書けるパスは作業場所として、読めるパスは参照用として渡せます。
 - 有効な範囲は system prompt にも出るので、モデルは自分がどこまで触れるかを知った上で動きます。
 
+### ワークスペースの指示ファイル
+
+作業ルールはワークスペース直下の `agent.md` に UTF-8 の Markdown で書けます。`AGENTS.md` も使えます。両方ある場合は `agent.md` を優先します。
+Chat・A2A・MCP は実行ごとにそのワークスペースの指示を読み込みます。チャット中に編集した内容は次のターンから反映されます。
+
 ### 会話中のディレクトリ追加
 
 CLI・GUIのどちらでも、起動し直さずに作業範囲を追加できます。

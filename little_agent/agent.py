@@ -487,6 +487,14 @@ class Agent:
             f"Writable paths: {_paths_text(self.config.writable_paths)}\n\n"
             f"Available tools:\n{self.tools.descriptions()}"
         )
+        workspace = self.config.workspace.resolve()
+        for filename in ("agent.md", "AGENTS.md"):
+            path = (workspace / filename).resolve()
+            if path.is_relative_to(workspace) and path.is_file():
+                instructions = path.read_text(encoding="utf-8-sig").strip()
+                if instructions:
+                    content += f"\n\n## Workspace instructions ({filename})\n{instructions}"
+                break
         if selected_skills:
             content += (
                 "\n\n## Available skills\n"
