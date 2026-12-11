@@ -14,6 +14,7 @@ from little_agent.commands import CommandContext, CommandRegistry
 from little_agent.config import AgentConfig
 from little_agent.control import StopController
 from little_agent.factory import build_agent
+from little_agent.llm import LocalRuleClient
 from little_agent.session import ChatSession
 from test_a2a import ServedAgent
 
@@ -22,9 +23,18 @@ class WorkModel:
     def __init__(self) -> None:
         self.review_inputs: list[dict] = []
         self.mode = "normal"
+        self.read_skill_before_review = False
 
     def complete(self, model, messages, tools):
         text = messages[-1].content
+        if self.read_skill_before_review:
+            if str(text).startswith("$work-review"):
+                return {"content": "", "tool_calls": [{
+                    "id": "read-review-skill", "name": "read_skill", "arguments": {"name": "work-review"}
+                }]}
+            if messages[-1].tool_call_id == "read-review-skill":
+                assert str(text).startswith("[read_skill]")
+                text = next(message.content for message in reversed(messages) if message.role == "user")
         if str(text).startswith("$work-review"):
             data = json.loads(text.split("## Context (JSON, provided for this task only)\n", 1)[1])
             self.review_inputs.append(data)
@@ -104,11 +114,13 @@ class WorkReviewTests(unittest.TestCase):
         return self.registry.dispatch(self.context, text).output
 
     def test_completed_work_sends_source_and_original_evidence_to_configured_a2a_profile(self):
+        self.model.read_skill_before_review = True
         peer = WikiPeer()
         with ServedAgent(peer) as served, patch.dict("os.environ", {
             "LITTLE_AGENT_A2A_PEERS": f"LLM_wiki={served.base_url}",
         }), patch("little_agent.work_review.shared_pool", return_value=PeerPool(self.agent.config)):
             output = self.dispatch("/work-review 資料Aの例外")
+            self.assertIn("保存。", output)
             key = re.search(r"[a-f0-9]{32}", output)[0]
             self.assertIn("wiki/target.md", output)
             self.assertIn("確認待ち 1件", output)
@@ -145,6 +157,28 @@ class WorkReviewTests(unittest.TestCase):
         self.assertEqual(len(self.model.review_inputs), 1)
         self.assertEqual(len(peer.requests), 2)
         self.assertEqual(peer.requests[0], peer.requests[1])
+
+    def test_wiki_failure_reports_peer_reason_and_keeps_review_pending(self):
+        peer = WikiPeer()
+        with ServedAgent(peer) as served, patch.dict("os.environ", {
+            "LITTLE_AGENT_A2A_PEERS": f"LLM_wiki={served.base_url}",
+        }), patch("little_agent.work_review.shared_pool", return_value=PeerPool(self.agent.config)), patch.object(
+            peer, "run", side_effect=RuntimeError("Wiki workspace is read-only.")
+        ):
+            output = self.dispatch("/work-review")
+            self.assertIn("Wiki workspace is read-only.", output)
+            key = re.search(r"[a-f0-9]{32}", output)[0]
+            self.assertIn(f"/work-review --retry {key}", output)
+            snapshot = json.loads(self.dispatch(f"/work-review --show {key}"))
+            self.assertEqual(snapshot["state"], "pending")
+            self.assertIn("Wiki workspace is read-only.", snapshot["error"])
+
+    def test_review_without_configured_llm_explains_how_to_enable_it(self):
+        self.agent.llm = LocalRuleClient()
+        output = self.dispatch("/work-review")
+        self.assertIn("OPENAI_API_KEY を設定", output)
+        self.assertNotIn("not valid JSON", output)
+        self.assertFalse((self.workspace / ".little_agent" / "work-review.sqlite3").exists())
 
     def test_fake_citation_never_reaches_wiki_and_does_not_consume_work_log(self):
         self.model.mode = "bad-quote"
